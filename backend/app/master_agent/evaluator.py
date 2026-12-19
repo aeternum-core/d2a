@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 from app.master_agent.prompts import EVAL_GENERATION_SYSTEM_PROMPT
 from app.master_agent.tools_registry import validate_tool_selection
 from app.models.schemas import DomainUnderstanding, EvaluationCriterionSpec
-from app.services.llm_service import LLMService, TokenUsage
+from app.services.llm_gateway.types import TaskProfile
+from app.services.llm_service import LLMService
 
 
 class GeneratedCriteriaList(BaseModel):
@@ -90,7 +93,7 @@ def generate_evals(
     domain_understanding: DomainUnderstanding,
     selected_tools: list[str],
     llm_service: LLMService | None = None,
-) -> tuple[list[EvaluationCriterionSpec], str, str, TokenUsage]:
+) -> tuple[list[EvaluationCriterionSpec], str, str, dict[str, Any]]:
     """Generate machine-evaluable criteria via LLM or explicit deterministic dev mode."""
     service = llm_service or LLMService()
     validated = validate_tool_selection(selected_tools)
@@ -102,7 +105,10 @@ def generate_evals(
             f"Selected allowlisted tools:\n{validated}"
         ),
         response_model=GeneratedCriteriaList,
+        task_profile=TaskProfile.STRUCTURED_FAST,
+        task_type="eval_criteria_generation",
     )
+    prov = result.to_provenance().to_dict()
 
     if result.data is not None and result.data.criteria:
         # Sanitize any tool_used required_tools to stay strictly inside allowlist
@@ -112,11 +118,11 @@ def generate_evals(
                 allowed = validate_tool_selection(list(c.config["required_tools"]))
                 c.config["required_tools"] = allowed or validated
             sanitized.append(c)
-        return sanitized, result.execution_mode, result.provider_notice, result.usage
+        return sanitized, result.execution_mode, result.provider_notice, prov
 
     return (
         _deterministic_criteria(validated),
         result.execution_mode,
         result.provider_notice,
-        result.usage,
+        prov,
     )

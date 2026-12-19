@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.db.repository import D2ARepository
@@ -21,6 +21,7 @@ from app.models.schemas import (
     CriterionResponse,
     DomainUnderstanding,
 )
+from app.services.idempotency_service import get_idempotency_store
 from app.services.llm_service import LLMConfigurationError, LLMInvocationError, LLMService
 from app.services.trace_service import serialize_version_detail
 from app.utils.logging import get_logger, log_event
@@ -32,9 +33,16 @@ logger = get_logger(__name__)
 @router.post("/build", response_model=BuildAgentResponse, status_code=status.HTTP_201_CREATED)
 def build_agent(
     payload: BuildAgentRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
 ) -> BuildAgentResponse:
     """Run the Master Agent LangGraph Creation Workflow and persist AgentSpec V1."""
+    eff_key = idempotency_key or payload.idempotency_key
+    idem_store = get_idempotency_store()
+    cached = idem_store.get("agents_build", eff_key)
+    if cached is not None:
+        return BuildAgentResponse.model_validate(cached)
+
     llm_service = LLMService()
     graph = build_creation_graph(llm_service=llm_service)
 
@@ -62,7 +70,12 @@ def build_agent(
     criteria_list = state["evaluation_criteria"]
     execution_mode = state.get("execution_mode", "deterministic_dev")
     llm_notice = state.get("llm_mode_notice", "")
-    token_usage = state.get("token_usage") or {}
+    provenance = state.get("llm_provenance") or {}
+    token_usage = state.get("token_usage") or provenance
+
+    # Persist creation LLM provenance inside existing domain_understanding JSONB (zero schema migration)
+    du_payload = domain_understanding.model_dump()
+    du_payload["llm_provenance"] = provenance
 
     repo = D2ARepository(db)
     agent, version, criterion_models = repo.create_agent_with_v1(
@@ -70,7 +83,7 @@ def build_agent(
         domain=agent_spec.domain,
         problem_description=payload.problem_description,
         agent_spec=agent_spec.model_dump(),
-        domain_understanding=domain_understanding.model_dump(),
+        domain_understanding=du_payload,
         criteria=criteria_list,
         change_summary="Initial AgentSpec v1 compiled by D2A Master Agent.",
         execution_mode=execution_mode,
@@ -128,9 +141,10 @@ def build_agent(
         domain_understanding=version.domain_understanding,
         evaluation_criteria=criteria_resp,
         latest_run=None,
+        llm_provenance=provenance,
     )
 
-    return BuildAgentResponse(
+    resp = BuildAgentResponse(
         agent=agent_summary,
         version=version_detail,
         domain_understanding=domain_understanding,
@@ -139,9 +153,13 @@ def build_agent(
         execution_mode=execution_mode,
         llm_mode_notice=llm_notice,
         workflow_steps_executed=state.get("workflow_steps_executed", []),
-        estimated_build_cost_inr=float(token_usage.get("estimated_cost_inr", 0.0)),
+        estimated_build_cost_inr=provenance.get("estimated_cost_inr"),
+        cost_available=bool(provenance.get("cost_available", False)),
         token_usage=token_usage,
+        llm_provenance=provenance,
     )
+    idem_store.set("agents_build", eff_key, resp.model_dump(mode="json"))
+    return resp
 
 
 @router.get("", response_model=list[AgentSummary])
@@ -215,10 +233,33 @@ def get_agent_version(
 
 @router.post("/{agent_id}/versions/{version_id}/approve", response_model=ApproveVersionResponse)
 def approve_agent_version(
-    agent_id: UUID, version_id: UUID, db: Session = Depends(get_db)
+    agent_id: UUID,
+    version_id: UUID,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    db: Session = Depends(get_db),
 ) -> ApproveVersionResponse:
     """Transactionally approve a version and mark prior approved versions superseded."""
+    idem_store = get_idempotency_store()
+    scope = f"approve:{agent_id}:{version_id}"
+    cached = idem_store.get(scope, idempotency_key)
+    if cached is not None:
+        return ApproveVersionResponse.model_validate(cached)
+
     repo = D2ARepository(db)
+    existing_ver = repo.get_version(agent_id, version_id)
+    if existing_ver and existing_ver.status == "approved":
+        resp = ApproveVersionResponse(
+            agent_id=agent_id,
+            approved_version_id=existing_ver.id,
+            approved_version_number=existing_ver.version_number,
+            superseded_version_ids=[],
+            status=existing_ver.status,
+            approved_at=existing_ver.approved_at,
+            message=f"Version v{existing_ver.version_number} is already approved and active (idempotent).",
+        )
+        idem_store.set(scope, idempotency_key, resp.model_dump(mode="json"))
+        return resp
+
     try:
         agent, approved, superseded_ids = repo.approve_version(agent_id, version_id)
     except LookupError as exc:
@@ -234,7 +275,7 @@ def approve_agent_version(
         superseded_count=len(superseded_ids),
     )
 
-    return ApproveVersionResponse(
+    resp = ApproveVersionResponse(
         agent_id=agent.id,
         approved_version_id=approved.id,
         approved_version_number=approved.version_number,
@@ -250,3 +291,5 @@ def approve_agent_version(
             )
         ),
     )
+    idem_store.set(scope, idempotency_key, resp.model_dump(mode="json"))
+    return resp

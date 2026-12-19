@@ -16,6 +16,7 @@ import { api } from "../lib/api";
 import { useApp } from "../context/AppContext";
 import type { BuildAgentResponse } from "../types/api";
 import { StatusBadge } from "../components/StatusBadge";
+import { ProvenancePill } from "../components/ProvenancePill";
 
 const DEMO_PROMPT =
   "I want to analyze why a particular urban road section experiences recurring waterlogging during heavy rainfall. I have rainfall intensity and duration records, elevation and slope information, drainage network data, culvert capacity information and site photographs. Build an analysis agent that identifies possible drainage bottlenecks, evaluates supporting evidence, identifies missing information and generates a structured engineering analysis report. The system should avoid unsupported conclusions and clearly distinguish confirmed evidence from alternative hypotheses.";
@@ -251,11 +252,17 @@ export function BuilderPage() {
                 {result.llm_mode_notice}
               </p>
             </div>
-            <div className="flex items-center gap-2 text-xs font-mono text-slate-300 bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800 shrink-0">
-              <Database className="w-3.5 h-3.5 text-emerald-400" />
-              Persisted ID: {result.agent.id.slice(0, 8)}…
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2 text-xs font-mono text-slate-300 bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800 shrink-0">
+                <Database className="w-3.5 h-3.5 text-emerald-400" />
+                Persisted ID: {result.agent.id.slice(0, 8)}…
+              </div>
             </div>
           </div>
+
+          {result.llm_provenance && (
+            <ProvenancePill label="Creation Provider" provenance={result.llm_provenance} />
+          )}
 
           {/* Workflow Pipeline Visual */}
           <section className="glass-card rounded-2xl p-6">

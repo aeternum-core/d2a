@@ -15,6 +15,8 @@ class CreationGraphState(TypedDict, total=False):
     execution_mode: str
     llm_mode_notice: str
     token_usage: dict[str, Any]
+    llm_provenance_entries: list[dict[str, Any]]
+    llm_provenance: dict[str, Any]
     workflow_steps_executed: list[str]
 
 
@@ -48,4 +50,6 @@ class OptimizationGraphState(TypedDict, total=False):
     execution_mode: str
     llm_mode_notice: str
     token_usage: dict[str, Any]
+    llm_provenance_entries: list[dict[str, Any]]
+    llm_provenance: dict[str, Any]
     workflow_steps_executed: list[str]

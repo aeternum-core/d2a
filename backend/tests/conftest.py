@@ -20,9 +20,21 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from app.config import get_settings
 from app.db.session import get_db
 from app.main import app
 from app.models.database_models import Base
+
+
+@pytest.fixture(autouse=True)
+def _isolate_offline_llm(monkeypatch):
+    """Keep the regular pytest suite 100% offline regardless of backend/.env."""
+    monkeypatch.setenv("LLM_PROVIDER", "deterministic_dev")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture(scope="function")

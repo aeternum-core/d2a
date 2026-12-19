@@ -27,6 +27,7 @@ import { useApp } from "../context/AppContext";
 import type { FeedbackEvent, OptimizeResponse } from "../types/api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { StatusBadge } from "../components/StatusBadge";
+import { ProvenancePill } from "../components/ProvenancePill";
 
 const EXAMPLE_FEEDBACK =
   "Reduce false positives. Prioritize precision over recall and require drainage connectivity before flagging a bottleneck. Do not classify an area as a bottleneck based on rainfall alone.";
@@ -423,6 +424,10 @@ export function EvolutionPage() {
                 : `Approve V${result.generated_version_number} as Active Version`}
             </button>
           </div>
+
+          {result.llm_provenance && (
+            <ProvenancePill label="Optimization Provider" provenance={result.llm_provenance} />
+          )}
 
           {/* Performance Comparison */}
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">

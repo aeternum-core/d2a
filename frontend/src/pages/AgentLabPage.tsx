@@ -86,7 +86,11 @@ export function AgentLabPage() {
   }, []);
 
   useEffect(() => {
-    if (selectedAgent && selectedVersionId) {
+    if (
+      selectedAgent &&
+      selectedVersionId &&
+      selectedAgent.versions.some((v) => v.id === selectedVersionId)
+    ) {
       void loadRunsForVersion(selectedAgent.id, selectedVersionId);
     }
   }, [selectedAgent, selectedVersionId, loadRunsForVersion]);

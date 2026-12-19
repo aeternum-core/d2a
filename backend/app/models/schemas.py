@@ -179,6 +179,7 @@ class ExecutionMetrics(BaseModel):
 class BuildAgentRequest(BaseModel):
     problem_description: str = Field(min_length=15, max_length=6000)
     agent_name: str | None = Field(default=None, max_length=120)
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class CriterionResponse(BaseModel):
@@ -214,6 +215,7 @@ class AgentVersionDetail(AgentVersionSummary):
     domain_understanding: dict[str, Any]
     evaluation_criteria: list[CriterionResponse] = Field(default_factory=list)
     latest_run: dict[str, Any] | None = None
+    llm_provenance: dict[str, Any] | None = None
 
 
 class AgentSummary(BaseModel):
@@ -245,8 +247,10 @@ class BuildAgentResponse(BaseModel):
     execution_mode: str
     llm_mode_notice: str
     workflow_steps_executed: list[str]
-    estimated_build_cost_inr: float = 0.0
+    estimated_build_cost_inr: float | None = None
+    cost_available: bool = False
     token_usage: dict[str, Any] = Field(default_factory=dict)
+    llm_provenance: dict[str, Any] | None = None
 
 
 class ExecutionTraceResponse(BaseModel):
@@ -303,6 +307,7 @@ class RunBenchmarkRequest(BaseModel):
 class OptimizeRequest(BaseModel):
     feedback: str = Field(min_length=5, max_length=4000)
     source_version_id: UUID | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class MetricDelta(BaseModel):
@@ -358,6 +363,7 @@ class OptimizeResponse(BaseModel):
     metric_deltas: list[MetricDelta]
     execution_mode: str
     llm_mode_notice: str
+    llm_provenance: dict[str, Any] | None = None
     workflow_steps_executed: list[str]
     no_change_justified: bool = False
 

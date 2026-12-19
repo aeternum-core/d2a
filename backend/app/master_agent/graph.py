@@ -16,7 +16,7 @@ from app.master_agent.state import (
 )
 from app.master_agent.tools_registry import execute_tool
 from app.models.schemas import AgentSpec, DomainUnderstanding, FailureDiagnosis
-from app.services.llm_service import LLMService, TokenUsage
+from app.services.llm_service import LLMService, merge_provenance
 
 
 # ============================================================================
@@ -28,15 +28,19 @@ def build_creation_graph(llm_service: LLMService | None = None):
     service = llm_service or LLMService()
 
     def node_understand_domain(state: CreationGraphState) -> dict[str, Any]:
-        understanding, mode, notice, usage = understand_domain(
+        understanding, mode, notice, prov = understand_domain(
             state["problem_description"], llm_service=service
         )
+        entries = list(state.get("llm_provenance_entries", [])) + [prov]
+        merged = merge_provenance(entries, settings=service.settings)
         steps = list(state.get("workflow_steps_executed", [])) + ["understand_domain"]
         return {
             "domain_understanding": understanding.model_dump(),
             "execution_mode": mode,
             "llm_mode_notice": notice,
-            "token_usage": usage.to_dict(service.settings),
+            "llm_provenance_entries": entries,
+            "llm_provenance": merged,
+            "token_usage": merged,
             "workflow_steps_executed": steps,
         }
 
@@ -48,23 +52,19 @@ def build_creation_graph(llm_service: LLMService | None = None):
 
     def node_generate_evals(state: CreationGraphState) -> dict[str, Any]:
         du = DomainUnderstanding.model_validate(state["domain_understanding"])
-        criteria, mode, notice, usage = generate_evals(
+        criteria, mode, notice, prov = generate_evals(
             du, state["selected_tools"], llm_service=service
         )
-        prev_usage = state.get("token_usage") or {}
-        combined = TokenUsage(
-            input_tokens=int(prev_usage.get("input_tokens", 0)) + usage.input_tokens,
-            output_tokens=int(prev_usage.get("output_tokens", 0)) + usage.output_tokens,
-            total_tokens=int(prev_usage.get("total_tokens", 0)) + usage.total_tokens,
-            provider=mode,
-            model=usage.model,
-        )
+        entries = list(state.get("llm_provenance_entries", [])) + [prov]
+        merged = merge_provenance(entries, settings=service.settings)
         steps = list(state.get("workflow_steps_executed", [])) + ["generate_evals"]
         return {
             "evaluation_criteria": [c.model_dump() for c in criteria],
             "execution_mode": mode,
             "llm_mode_notice": notice,
-            "token_usage": combined.to_dict(service.settings),
+            "llm_provenance_entries": entries,
+            "llm_provenance": merged,
+            "token_usage": merged,
             "workflow_steps_executed": steps,
         }
 
@@ -236,19 +236,23 @@ def build_optimization_graph(llm_service: LLMService | None = None):
 
     def node_diagnose_failures(state: OptimizationGraphState) -> dict[str, Any]:
         v1_spec = AgentSpec.model_validate(state["v1_spec"])
-        diagnosis, mode, notice, usage = diagnose_failures(
+        diagnosis, mode, notice, prov = diagnose_failures(
             v1_spec=v1_spec,
             v1_metrics=state["v1_metrics"],
             v1_traces=state["v1_traces"],
             feedback_text=state["feedback_text"],
             llm_service=service,
         )
+        entries = list(state.get("llm_provenance_entries", [])) + [prov]
+        merged = merge_provenance(entries, settings=service.settings)
         steps = list(state.get("workflow_steps_executed", [])) + ["diagnose_failures"]
         return {
             "failure_diagnosis": diagnosis.model_dump(),
             "execution_mode": mode,
             "llm_mode_notice": notice,
-            "token_usage": usage.to_dict(service.settings),
+            "llm_provenance_entries": entries,
+            "llm_provenance": merged,
+            "token_usage": merged,
             "workflow_steps_executed": steps,
         }
 
@@ -257,21 +261,15 @@ def build_optimization_graph(llm_service: LLMService | None = None):
         diagnosis = FailureDiagnosis.model_validate(state["failure_diagnosis"])
         next_ver = int(state.get("source_version_number", 1)) + 1
 
-        v2_spec, diffs, change_summary, no_change, mode, notice, usage = propose_agent_v2(
+        v2_spec, diffs, change_summary, no_change, mode, notice, prov = propose_agent_v2(
             v1_spec=v1_spec,
             next_version_number=next_ver,
             diagnosis=diagnosis,
             feedback_text=state["feedback_text"],
             llm_service=service,
         )
-        prev_usage = state.get("token_usage") or {}
-        combined = TokenUsage(
-            input_tokens=int(prev_usage.get("input_tokens", 0)) + usage.input_tokens,
-            output_tokens=int(prev_usage.get("output_tokens", 0)) + usage.output_tokens,
-            total_tokens=int(prev_usage.get("total_tokens", 0)) + usage.total_tokens,
-            provider=mode,
-            model=usage.model,
-        )
+        entries = list(state.get("llm_provenance_entries", [])) + [prov]
+        merged = merge_provenance(entries, settings=service.settings)
         steps = list(state.get("workflow_steps_executed", [])) + ["propose_agent_v2"]
         return {
             "v2_spec": v2_spec.model_dump(),
@@ -280,7 +278,9 @@ def build_optimization_graph(llm_service: LLMService | None = None):
             "no_change_justified": no_change,
             "execution_mode": mode,
             "llm_mode_notice": notice,
-            "token_usage": combined.to_dict(service.settings),
+            "llm_provenance_entries": entries,
+            "llm_provenance": merged,
+            "token_usage": merged,
             "workflow_steps_executed": steps,
         }
 

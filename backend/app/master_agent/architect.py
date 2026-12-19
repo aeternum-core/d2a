@@ -16,7 +16,8 @@ from app.models.schemas import (
     ThresholdConfig,
     WorkflowStepSpec,
 )
-from app.services.llm_service import LLMService, TokenUsage
+from app.services.llm_gateway.types import TaskProfile
+from app.services.llm_service import LLMService
 
 
 def _deterministic_domain_understanding(problem_description: str) -> DomainUnderstanding:
@@ -113,22 +114,25 @@ def _deterministic_domain_understanding(problem_description: str) -> DomainUnder
 
 def understand_domain(
     problem_description: str, llm_service: LLMService | None = None
-) -> tuple[DomainUnderstanding, str, str, TokenUsage]:
+) -> tuple[DomainUnderstanding, str, str, dict[str, Any]]:
     """Interpret the natural-language domain problem via LLM or explicit deterministic dev mode."""
     service = llm_service or LLMService()
     result = service.generate_structured(
         system_prompt=DOMAIN_UNDERSTANDING_SYSTEM_PROMPT,
         user_prompt=f"Domain problem description:\n{problem_description}",
         response_model=DomainUnderstanding,
+        task_profile=TaskProfile.REASONING_MEDIUM,
+        task_type="domain_understanding",
     )
+    prov = result.to_provenance().to_dict()
     if result.data is not None:
-        return result.data, result.execution_mode, result.provider_notice, result.usage
+        return result.data, result.execution_mode, result.provider_notice, prov
 
     return (
         _deterministic_domain_understanding(problem_description),
         result.execution_mode,
         result.provider_notice,
-        result.usage,
+        prov,
     )
 
 

@@ -18,7 +18,8 @@ from app.models.schemas import (
     FailureDiagnosis,
     ThresholdConfig,
 )
-from app.services.llm_service import LLMService, TokenUsage
+from app.services.llm_gateway.types import TaskProfile
+from app.services.llm_service import LLMService
 
 
 class ProposedV2Changes(BaseModel):
@@ -166,7 +167,7 @@ def diagnose_failures(
     v1_traces: list[dict[str, Any]],
     feedback_text: str,
     llm_service: LLMService | None = None,
-) -> tuple[FailureDiagnosis, str, str, TokenUsage]:
+) -> tuple[FailureDiagnosis, str, str, dict[str, Any]]:
     """Diagnose execution failures from real traces and user feedback."""
     service = llm_service or LLMService()
     compact_traces = [
@@ -202,9 +203,12 @@ def diagnose_failures(
             f"User feedback:\n{feedback_text}"
         ),
         response_model=FailureDiagnosis,
+        task_profile=TaskProfile.REASONING_HEAVY,
+        task_type="feedback_interpretation",
     )
+    prov = result.to_provenance().to_dict()
     if result.data is not None:
-        return result.data, result.execution_mode, result.provider_notice, result.usage
+        return result.data, result.execution_mode, result.provider_notice, prov
 
     return (
         _deterministic_diagnose_failures(
@@ -215,7 +219,7 @@ def diagnose_failures(
         ),
         result.execution_mode,
         result.provider_notice,
-        result.usage,
+        prov,
     )
 
 
@@ -447,7 +451,7 @@ def propose_agent_v2(
     diagnosis: FailureDiagnosis,
     feedback_text: str,
     llm_service: LLMService | None = None,
-) -> tuple[AgentSpec, list[ConfigDiffEntry], str, bool, str, str, TokenUsage]:
+) -> tuple[AgentSpec, list[ConfigDiffEntry], str, bool, str, str, dict[str, Any]]:
     """Generate a new versioned AgentSpec without mutating V1."""
     service = llm_service or LLMService()
     result = service.generate_structured(
@@ -458,7 +462,10 @@ def propose_agent_v2(
             f"User feedback:\n{feedback_text}"
         ),
         response_model=ProposedV2Changes,
+        task_profile=TaskProfile.REASONING_HEAVY,
+        task_type="agent_optimization",
     )
+    prov = result.to_provenance().to_dict()
 
     proposal: ProposedV2Changes
     if result.data is not None:
@@ -490,5 +497,5 @@ def propose_agent_v2(
         proposal.no_change_justified,
         result.execution_mode,
         result.provider_notice,
-        result.usage,
+        prov,
     )

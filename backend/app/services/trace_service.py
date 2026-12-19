@@ -57,13 +57,15 @@ def serialize_version_detail(version: AgentVersionModel) -> dict[str, Any]:
     completed_runs.sort(key=lambda r: r.created_at, reverse=True)
     latest = completed_runs[0] if completed_runs else None
 
+    du = version.domain_understanding or {}
+    provenance = du.get("llm_provenance") if isinstance(du, dict) else None
     return {
         "id": version.id,
         "agent_id": version.agent_id,
         "version_number": version.version_number,
         "parent_version_id": version.parent_version_id,
         "agent_spec": version.agent_spec,
-        "domain_understanding": version.domain_understanding or {},
+        "domain_understanding": du,
         "change_summary": version.change_summary,
         "status": version.status,
         "execution_mode": version.execution_mode,
@@ -84,4 +86,5 @@ def serialize_version_detail(version: AgentVersionModel) -> dict[str, Any]:
             for c in (version.evaluation_criteria or [])
         ],
         "latest_run": serialize_run_summary(latest),
+        "llm_provenance": provenance,
     }

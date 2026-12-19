@@ -1,3 +1,73 @@
+export interface GatewayDiagnostics {
+  scope: "process_local";
+  policy: {
+    free_only_mode: boolean;
+    allow_paid_fallback: boolean;
+    allow_cross_provider_fallback: boolean;
+    total_attempt_budget: number;
+    workflow_deadline_s: number;
+    timeouts_s: {
+      structured_fast: number;
+      reasoning_medium: number;
+      reasoning_heavy: number;
+    };
+    budget_inr_limit: number | null;
+    budget_spent_inr: number;
+  };
+  providers: Record<
+    string,
+    {
+      provider_id: string;
+      display_name: string;
+      enabled: boolean;
+      is_paid: boolean;
+      healthy: boolean;
+      unhealthy_reason: string | null;
+      request_count: number;
+      failure_count: number;
+    }
+  >;
+  models: Record<
+    string,
+    {
+      provider_id: string;
+      model_id: string;
+      circuit_state: "closed" | "open" | "half_open";
+      permanently_unavailable: boolean;
+      cooldown_remaining_s: number;
+      request_count: number;
+      success_count: number;
+      failure_count: number;
+      fallback_count: number;
+      avg_latency_ms: number | null;
+      input_tokens_total: number;
+      output_tokens_total: number;
+      known_cost_inr_total: number | null;
+      last_error_class: string | null;
+      priority: number;
+      is_free_tier: boolean;
+      reasoning_tier: string;
+      supports_json_schema: boolean;
+      supports_tools: boolean;
+      rpm_last_60s: number;
+      tpm_last_60s: number;
+    }
+  >;
+}
+
+export interface AttemptRecord {
+  provider: string;
+  model_id: string;
+  attempt_number: number;
+  kind: "primary" | "retry" | "fallback";
+  status: "success" | "error" | "skipped";
+  error_class: string | null;
+  status_code: number | null;
+  latency_ms: number;
+  retry_after_s: number | null;
+  message: string | null;
+}
+
 export interface HealthStatus {
   status: "ok" | "degraded" | "error";
   service: string;
@@ -13,10 +83,14 @@ export interface HealthStatus {
   };
   llm: {
     mode: "gemini" | "openai_compatible" | "deterministic_dev" | "unconfigured";
+    configured_provider?: string;
     configured: boolean;
+    credentials_configured?: boolean;
     is_live_llm: boolean;
     model?: string | null;
     notice: string;
+    pricing_configured?: boolean;
+    gateway?: GatewayDiagnostics;
   };
   dataset: {
     loaded: boolean;
@@ -156,6 +230,32 @@ export interface ExecutionRun {
   synthetic_dataset_disclosure?: string;
 }
 
+export interface LLMProvenance {
+  provider: string;
+  mode: string;
+  model_requested?: string | null;
+  model_id: string | null;
+  task_profile?: string;
+  routing_reason?: string;
+  failover_triggered?: boolean;
+  retry_count?: number;
+  attempt_chain?: AttemptRecord[];
+  timestamp?: string;
+  usage_available: boolean;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  thinking_tokens: number | null;
+  total_tokens: number | null;
+  estimated_cost_inr: number | null;
+  cost_available: boolean;
+  cost_is_estimate: boolean;
+  cost_source?: string;
+  latency_ms: number;
+  call_count?: number;
+  attempts_total?: number;
+  note?: string;
+}
+
 export interface AgentVersion {
   id: string;
   agent_id: string;
@@ -170,6 +270,7 @@ export interface AgentVersion {
   domain_understanding: DomainUnderstanding;
   evaluation_criteria: EvaluationCriterion[];
   latest_run: ExecutionRun | null;
+  llm_provenance?: LLMProvenance | null;
 }
 
 export interface AgentSummary {
@@ -199,8 +300,10 @@ export interface BuildAgentResponse {
   execution_mode: string;
   llm_mode_notice: string;
   workflow_steps_executed: string[];
-  estimated_build_cost_inr: number;
+  estimated_build_cost_inr: number | null;
+  cost_available?: boolean;
   token_usage: Record<string, unknown>;
+  llm_provenance?: LLMProvenance | null;
 }
 
 export interface CriterionResult {
@@ -306,6 +409,7 @@ export interface OptimizeResponse {
   metric_deltas: MetricDelta[];
   execution_mode: string;
   llm_mode_notice: string;
+  llm_provenance?: LLMProvenance | null;
   workflow_steps_executed: string[];
   no_change_justified: boolean;
 }

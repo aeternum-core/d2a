@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.db.repository import D2ARepository
@@ -17,6 +17,7 @@ from app.models.schemas import (
     OptimizeResponse,
 )
 from app.services.execution_service import execute_benchmark_for_version
+from app.services.idempotency_service import get_idempotency_store
 from app.services.llm_service import LLMConfigurationError, LLMInvocationError, LLMService
 from app.services.metrics_service import compute_metric_deltas
 from app.services.trace_service import serialize_trace
@@ -30,9 +31,17 @@ logger = get_logger(__name__)
 def optimize_agent(
     agent_id: UUID,
     payload: OptimizeRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
 ) -> OptimizeResponse:
     """Analyze real source-version traces, generate V2, rerun benchmark, and return genuine deltas."""
+    eff_key = idempotency_key or payload.idempotency_key
+    idem_store = get_idempotency_store()
+    scope = f"optimize:{agent_id}"
+    cached = idem_store.get(scope, eff_key)
+    if cached is not None:
+        return OptimizeResponse.model_validate(cached)
+
     repo = D2ARepository(db)
     agent = repo.get_agent(agent_id)
     if not agent:
@@ -118,13 +127,20 @@ def optimize_agent(
     no_change = bool(state.get("no_change_justified", False))
     execution_mode = state.get("execution_mode", "deterministic_dev")
     llm_notice = state.get("llm_mode_notice", "")
+    provenance = state.get("llm_provenance") or {}
+
+    # Preserve V1's domain_understanding without mutating V1; attach V2 optimization provenance separately
+    v2_du = dict(source_version.domain_understanding or {})
+    if "llm_provenance" in v2_du:
+        v2_du["creation_llm_provenance"] = v2_du.get("creation_llm_provenance") or v2_du["llm_provenance"]
+    v2_du["llm_provenance"] = provenance
 
     # Persist V2 as a separate immutable version (NEVER overwrite V1)
     v2_version, _ = repo.create_new_version(
         agent_id=agent_id,
         parent_version_id=source_version.id,
         agent_spec=v2_spec,
-        domain_understanding=source_version.domain_understanding or {},
+        domain_understanding=v2_du,
         criteria=source_criteria,
         change_summary=change_summary,
         execution_mode=execution_mode,
@@ -154,6 +170,7 @@ def optimize_agent(
             "change_summary": change_summary,
             "config_diff": [d.model_dump() for d in config_diff],
             "no_change_justified": no_change,
+            "llm_provenance": provenance,
         },
     )
 
@@ -174,7 +191,7 @@ def optimize_agent(
         v2_f1=v2_metrics.get("f1_score"),
     )
 
-    return OptimizeResponse(
+    resp = OptimizeResponse(
         feedback_event_id=feedback_event.id,
         agent_id=agent_id,
         source_version_id=source_version.id,
@@ -193,9 +210,12 @@ def optimize_agent(
         metric_deltas=deltas,
         execution_mode=execution_mode,
         llm_mode_notice=llm_notice,
+        llm_provenance=provenance,
         workflow_steps_executed=workflow_steps,
         no_change_justified=no_change,
     )
+    idem_store.set(scope, eff_key, resp.model_dump(mode="json"))
+    return resp
 
 
 @router.get("/{agent_id}/feedback-events")

@@ -112,8 +112,19 @@ export function Layout() {
 
             {llmMode && (
               <span
-                title={health?.llm?.notice}
-                className={`hidden lg:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                title={(() => {
+                  const gw = health?.llm?.gateway;
+                  if (!gw) return health?.llm?.notice;
+                  const provSummary = Object.values(gw.providers)
+                    .filter((p) => p.enabled)
+                    .map((p) => `${p.provider_id}: ${p.healthy ? "healthy" : "unhealthy"} (${p.request_count} req, ${p.failure_count} fail)`)
+                    .join(" | ");
+                  const modelSummary = Object.values(gw.models)
+                    .map((m) => `${m.provider_id}/${m.model_id}: ${m.circuit_state}${m.permanently_unavailable ? " [404]" : ""}${m.cooldown_remaining_s > 0 ? ` [cooldown ${m.cooldown_remaining_s}s]` : ""}`)
+                    .join(" | ");
+                  return `${health?.llm?.notice}\nScope: ${gw.scope} | Free-only: ${gw.policy.free_only_mode}\nProviders: ${provSummary}\nModels: ${modelSummary || "none"}`;
+                })()}
+                className={`hidden lg:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-medium border cursor-help ${
                   llmMode === "deterministic_dev"
                     ? "bg-amber-500/10 text-amber-300 border-amber-500/30"
                     : llmMode === "unconfigured"
@@ -124,9 +135,9 @@ export function Layout() {
                 {llmMode === "deterministic_dev"
                   ? "Dev Mode (Deterministic)"
                   : llmMode === "gemini"
-                  ? `Gemini`
+                  ? `Live Gemini${health?.llm?.model ? ` · ${health.llm.model}` : ""}`
                   : llmMode === "openai_compatible"
-                  ? "OpenAI-Compat"
+                  ? `OpenAI-Compat${health?.llm?.model ? ` · ${health.llm.model}` : ""}`
                   : "LLM Unconfigured"}
               </span>
             )}

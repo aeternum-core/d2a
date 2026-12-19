@@ -107,11 +107,11 @@ def calculate_metrics(
     settings = get_settings()
     pricing_assumptions = {
         "currency": "INR",
-        "usd_to_inr_rate": settings.usd_to_inr_rate,
-        "input_price_per_1m_tokens_usd": settings.llm_input_price_per_1m_tokens_usd,
-        "output_price_per_1m_tokens_usd": settings.llm_output_price_per_1m_tokens_usd,
+        "usd_to_inr": settings.usd_to_inr,
+        "gemini_input_cost_per_1m_usd": settings.gemini_input_cost_per_1m_usd,
+        "gemini_output_cost_per_1m_usd": settings.gemini_output_cost_per_1m_usd,
         "note": (
-            "Deterministic tool-only execution incurs ₹0.00 LLM cost."
+            "Deterministic tool-only execution incurs ₹0.00 LLM cost (zero model calls)."
             if cost_source == "deterministic_tool_only"
             else "Estimated from recorded token usage and configured pricing rates (not an invoice)."
         ),

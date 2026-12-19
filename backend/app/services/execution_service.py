@@ -217,6 +217,29 @@ def execute_benchmark_for_version(
         )
         metrics_dict = metrics.model_dump()
         metrics_dict["version_number"] = version.version_number
+        metrics_dict["llm_provenance"] = {
+            "provider": "deterministic_tools",
+            "mode": "deterministic_tools",
+            "model_requested": None,
+            "model_id": None,
+            "task_profile": "deterministic_execution",
+            "failover_triggered": False,
+            "retry_count": 0,
+            "attempt_chain": [],
+            "usage_available": False,
+            "input_tokens": None,
+            "output_tokens": None,
+            "thinking_tokens": None,
+            "total_tokens": None,
+            "estimated_cost_inr": 0.0,
+            "cost_available": True,
+            "cost_source": "deterministic_no_llm",
+            "cost_is_estimate": False,
+            "latency_ms": total_duration_ms,
+            "call_count": 0,
+            "attempts_total": 0,
+            "note": "Benchmark execution invokes deterministic Python tools only; zero LLM calls made.",
+        }
 
         completed_run = repo.complete_run(
             run_id=run.id,

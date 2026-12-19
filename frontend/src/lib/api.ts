@@ -4,13 +4,19 @@ import type {
   AgentVersion,
   ApproveVersionResponse,
   BuildAgentResponse,
+  CustomSpecProfile,
+  DatasetValidationResult,
   DomainsResponse,
+  DraftSpecRequest,
+  DraftSpecResponse,
   ExecutionRun,
   ExecutionTrace,
   FeedbackEvent,
+  GenerateDatasetRequest,
   HealthStatus,
   OptimizeResponse,
   TraceFilter,
+  ValidateDatasetRequest,
 } from "../types/api";
 
 const API_BASE =
@@ -88,6 +94,48 @@ export const api = {
         agent_name: agentName?.trim() || undefined,
         domain_id: domainId?.trim() || undefined,
         thresholds: thresholds && Object.keys(thresholds).length > 0 ? thresholds : undefined,
+      }),
+    }),
+
+  draftCustomSpec: (payload: DraftSpecRequest) =>
+    request<DraftSpecResponse>("/custom-agents/draft-spec", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  validateCustomDataset: (payload: ValidateDatasetRequest) =>
+    request<DatasetValidationResult>("/custom-agents/validate-dataset", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  generateCustomDataset: (payload: GenerateDatasetRequest) =>
+    request<DatasetValidationResult>("/custom-agents/generate-dataset", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  buildCustomAgent: (payload: {
+    problemDescription: string;
+    agentName?: string;
+    agentDomain?: string;
+    customProfile: CustomSpecProfile;
+    datasetBundle: DatasetValidationResult;
+    parameterOverrides?: Record<string, unknown>;
+  }) =>
+    request<BuildAgentResponse>("/agents/build", {
+      method: "POST",
+      body: JSON.stringify({
+        problem_description: payload.problemDescription,
+        agent_name: payload.agentName?.trim() || undefined,
+        agent_domain: payload.agentDomain?.trim() || undefined,
+        spec_mode: "custom_spec",
+        custom_profile: payload.customProfile,
+        dataset_bundle: payload.datasetBundle,
+        parameter_overrides:
+          payload.parameterOverrides && Object.keys(payload.parameterOverrides).length > 0
+            ? payload.parameterOverrides
+            : undefined,
       }),
     }),
 

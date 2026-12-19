@@ -34,10 +34,10 @@ const GENERIC_EXAMPLE_FEEDBACK =
   "Reduce false positives. Prioritize precision over recall and require stronger verified evidence before flagging a positive outcome.";
 
 const OPT_STEPS = [
-  { id: "load_v1_traces", label: "Load V1 Traces" },
+  { id: "load_v1_traces", label: "Load Source Traces" },
   { id: "diagnose_failures", label: "Diagnose Failures" },
   { id: "propose_agent_v2", label: "Generate AgentSpec V2" },
-  { id: "run_v2_tests", label: "Run 12-Case Benchmark & Compare" },
+  { id: "run_v2_tests", label: "Run Benchmark & Compare" },
 ];
 
 export function EvolutionPage() {
@@ -57,18 +57,32 @@ export function EvolutionPage() {
   const selectedAgentId = selectedAgent?.id ?? null;
   const activeAgentIdRef = useRef<string | null>(selectedAgentId);
   activeAgentIdRef.current = selectedAgentId;
+  // Independent request-ownership tokens:
+  // - agentSwitchSeqRef increments ONLY when selectedAgentId changes (never on same-agent object refresh)
+  // - historySeqRef guards listFeedbackEvents without invalidating optimize/approve
+  // - optimizeOpSeqRef / approveOpSeqRef ensure a stale op never clears a newer op's busy state
+  const agentSwitchSeqRef = useRef(0);
+  const historySeqRef = useRef(0);
+  const optimizeOpSeqRef = useRef(0);
+  const approveOpSeqRef = useRef(0);
 
   // Bind any displayed optimization result strictly to the currently selected agent
   const activeResult =
     result && selectedAgentId && result.agent_id === selectedAgentId ? result : null;
 
-  // Reset agent-scoped optimization, error, and confirmation state on agent switch
+  // Reset all agent-scoped state immediately on actual agent switch (handles A->B->A transitions)
   useEffect(() => {
+    agentSwitchSeqRef.current += 1;
+    historySeqRef.current += 1;
+    optimizeOpSeqRef.current += 1;
+    approveOpSeqRef.current += 1;
     setResult(null);
     setError(null);
     setConfirmOpen(false);
     setApproving(false);
     setOptimizing(false);
+    setHistory([]);
+    setFeedback("");
   }, [selectedAgentId]);
 
   useEffect(() => {
@@ -86,18 +100,29 @@ export function EvolutionPage() {
       prev && selectedAgent.versions.some((v) => v.id === prev) ? prev : defaultSource
     );
 
-    let cancelled = false;
+    const switchSeq = agentSwitchSeqRef.current;
+    const histSeq = ++historySeqRef.current;
+    const reqAgentId = selectedAgent.id;
     api
-      .listFeedbackEvents(selectedAgent.id)
+      .listFeedbackEvents(reqAgentId)
       .then((events) => {
-        if (!cancelled) setHistory(events);
+        if (
+          agentSwitchSeqRef.current === switchSeq &&
+          historySeqRef.current === histSeq &&
+          activeAgentIdRef.current === reqAgentId
+        ) {
+          setHistory(events);
+        }
       })
       .catch(() => {
-        if (!cancelled) setHistory([]);
+        if (
+          agentSwitchSeqRef.current === switchSeq &&
+          historySeqRef.current === histSeq &&
+          activeAgentIdRef.current === reqAgentId
+        ) {
+          setHistory([]);
+        }
       });
-    return () => {
-      cancelled = true;
-    };
   }, [selectedAgent]);
 
   const sourceVersion = selectedAgent?.versions.find((v) => v.id === sourceVersionId);
@@ -108,7 +133,10 @@ export function EvolutionPage() {
           d.name.toLowerCase() === selectedAgent.domain.toLowerCase()
       )
     : undefined;
-  const exampleFeedback = agentDomainMeta?.example_feedback?.trim() || GENERIC_EXAMPLE_FEEDBACK;
+  const isCustomSpec = sourceVersion?.agent_spec?.spec_mode === "custom_spec";
+  const exampleFeedback = isCustomSpec
+    ? GENERIC_EXAMPLE_FEEDBACK
+    : agentDomainMeta?.example_feedback?.trim() || GENERIC_EXAMPLE_FEEDBACK;
 
   const handleLoadExample = () => {
     setFeedback(exampleFeedback);
@@ -122,6 +150,8 @@ export function EvolutionPage() {
       return;
     }
     const targetAgentId = selectedAgent.id;
+    const switchSeq = agentSwitchSeqRef.current;
+    const opSeq = ++optimizeOpSeqRef.current;
     setOptimizing(true);
     setError(null);
     setConfirmOpen(false);
@@ -131,32 +161,73 @@ export function EvolutionPage() {
         feedback.trim(),
         sourceVersionId || undefined
       );
-      if (activeAgentIdRef.current !== targetAgentId) return;
+      if (
+        agentSwitchSeqRef.current !== switchSeq ||
+        optimizeOpSeqRef.current !== opSeq ||
+        activeAgentIdRef.current !== targetAgentId
+      ) {
+        return;
+      }
       if (opt.agent_id !== targetAgentId) {
         setError("Optimization response did not match the selected agent.");
         return;
       }
       setResult(opt);
       await refreshSelectedAgent(targetAgentId);
+      if (
+        agentSwitchSeqRef.current !== switchSeq ||
+        optimizeOpSeqRef.current !== opSeq ||
+        activeAgentIdRef.current !== targetAgentId
+      ) {
+        return;
+      }
       await refreshAgents();
+      if (
+        agentSwitchSeqRef.current !== switchSeq ||
+        optimizeOpSeqRef.current !== opSeq ||
+        activeAgentIdRef.current !== targetAgentId
+      ) {
+        return;
+      }
+      const histSeq = ++historySeqRef.current;
       const updatedHistory = await api.listFeedbackEvents(targetAgentId);
-      if (activeAgentIdRef.current === targetAgentId) {
+      if (
+        agentSwitchSeqRef.current === switchSeq &&
+        historySeqRef.current === histSeq &&
+        activeAgentIdRef.current === targetAgentId
+      ) {
         setHistory(updatedHistory);
       }
-      pushToast({
-        type: "success",
-        title: `Generated & tested v${opt.generated_version_number}`,
-        description: opt.no_change_justified
-          ? "No parameter changes were strictly justified by the diagnosis."
-          : `${opt.config_diff.length} configuration field(s) updated and benchmarked.`,
-      });
+      if (
+        agentSwitchSeqRef.current === switchSeq &&
+        optimizeOpSeqRef.current === opSeq &&
+        activeAgentIdRef.current === targetAgentId
+      ) {
+        pushToast({
+          type: "success",
+          title: `Generated & tested v${opt.generated_version_number}`,
+          description: opt.no_change_justified
+            ? "No parameter changes were strictly justified by the diagnosis."
+            : `${opt.config_diff.length} configuration field(s) updated and benchmarked.`,
+        });
+      }
     } catch (err) {
-      if (activeAgentIdRef.current !== targetAgentId) return;
+      if (
+        agentSwitchSeqRef.current !== switchSeq ||
+        optimizeOpSeqRef.current !== opSeq ||
+        activeAgentIdRef.current !== targetAgentId
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : "Optimization workflow failed.";
       setError(msg);
       pushToast({ type: "error", title: "Optimization failed", description: msg });
     } finally {
-      if (activeAgentIdRef.current === targetAgentId) {
+      if (
+        agentSwitchSeqRef.current === switchSeq &&
+        optimizeOpSeqRef.current === opSeq &&
+        activeAgentIdRef.current === targetAgentId
+      ) {
         setOptimizing(false);
       }
     }
@@ -171,12 +242,34 @@ export function EvolutionPage() {
     }
     const targetAgentId = selectedAgent.id;
     const targetVersionId = activeResult.generated_version_id;
+    const switchSeq = agentSwitchSeqRef.current;
+    const opSeq = ++approveOpSeqRef.current;
     setApproving(true);
     try {
       const approval = await api.approveVersion(targetAgentId, targetVersionId);
-      if (activeAgentIdRef.current !== targetAgentId) return;
+      if (
+        agentSwitchSeqRef.current !== switchSeq ||
+        approveOpSeqRef.current !== opSeq ||
+        activeAgentIdRef.current !== targetAgentId
+      ) {
+        return;
+      }
       await refreshSelectedAgent(targetAgentId);
+      if (
+        agentSwitchSeqRef.current !== switchSeq ||
+        approveOpSeqRef.current !== opSeq ||
+        activeAgentIdRef.current !== targetAgentId
+      ) {
+        return;
+      }
       await refreshAgents();
+      if (
+        agentSwitchSeqRef.current !== switchSeq ||
+        approveOpSeqRef.current !== opSeq ||
+        activeAgentIdRef.current !== targetAgentId
+      ) {
+        return;
+      }
       setConfirmOpen(false);
       pushToast({
         type: "success",
@@ -184,12 +277,22 @@ export function EvolutionPage() {
         description: approval.message,
       });
     } catch (err) {
-      if (activeAgentIdRef.current !== targetAgentId) return;
+      if (
+        agentSwitchSeqRef.current !== switchSeq ||
+        approveOpSeqRef.current !== opSeq ||
+        activeAgentIdRef.current !== targetAgentId
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : "Version approval failed.";
       setError(msg);
       pushToast({ type: "error", title: "Approval failed", description: msg });
     } finally {
-      if (activeAgentIdRef.current === targetAgentId) {
+      if (
+        agentSwitchSeqRef.current === switchSeq &&
+        approveOpSeqRef.current === opSeq &&
+        activeAgentIdRef.current === targetAgentId
+      ) {
         setApproving(false);
       }
     }
@@ -221,8 +324,9 @@ export function EvolutionPage() {
     generatedVersion?.status === "approved" ||
     Boolean(activeResult && selectedAgent.approved_version_id === activeResult.generated_version_id);
 
-  const comparisonChartData = activeResult
-    ? [
+  const comparisonChartData =
+    activeResult && activeResult.dataset_compatible !== false
+      ? [
         {
           metric: "Precision",
           [`v${activeResult.source_version_number}`]:
@@ -351,7 +455,7 @@ export function EvolutionPage() {
               </div>
             ) : (
               <p className="text-xs text-amber-300 mt-1.5">
-                This version has no benchmark run yet. Run the 12-case benchmark in Agent Lab
+                This version has no benchmark run yet. Run the benchmark in Agent Lab
                 before optimizing.
               </p>
             )}
@@ -379,7 +483,7 @@ export function EvolutionPage() {
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30 transition-colors self-start sm:self-auto"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            Load Precision Feedback Example
+            {isCustomSpec ? "Load Example Feedback" : "Load Precision Feedback Example"}
           </button>
         </div>
 
@@ -465,6 +569,18 @@ export function EvolutionPage() {
                     No change justified
                   </span>
                 )}
+                {activeResult.optimization_scope && (
+                  <span
+                    data-testid="optimization-scope-badge"
+                    className={`px-2 py-0.5 rounded text-xs font-mono border ${
+                      activeResult.optimization_scope === "blind_tune_only"
+                        ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/35"
+                        : "bg-amber-500/10 text-amber-300 border-amber-500/35"
+                    }`}
+                  >
+                    {activeResult.optimization_scope}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-400 mt-1 leading-relaxed max-w-3xl">
                 {activeResult.change_summary}
@@ -483,113 +599,200 @@ export function EvolutionPage() {
             </button>
           </div>
 
+          {activeResult.dataset_compatible === false && (
+            <div
+              role="alert"
+              data-testid="dataset-incompatible-banner"
+              className="rounded-xl bg-rose-500/15 border border-rose-500/45 px-4 py-3 text-xs text-rose-100 space-y-1"
+            >
+              <div className="font-semibold text-rose-200">
+                Dataset Compatibility Mismatch — Deltas Suppressed
+              </div>
+              <p className="leading-relaxed">
+                {activeResult.dataset_compatibility_detail ??
+                  "Source and generated versions were evaluated on different dataset fingerprints; same-dataset deltas are suppressed."}
+              </p>
+            </div>
+          )}
+
+          {activeResult.dataset_compatible === null && activeResult.dataset_compatibility_detail && (
+            <div
+              role="note"
+              data-testid="dataset-compat-unverified"
+              className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-2.5 text-xs text-amber-100"
+            >
+              {activeResult.dataset_compatibility_detail}
+            </div>
+          )}
+
+          {activeResult.overfitting_warning && (
+            <div
+              role="alert"
+              data-testid="overfitting-warning-banner"
+              className="rounded-xl bg-rose-500/15 border border-rose-500/45 px-4 py-3 text-xs text-rose-100 space-y-1"
+            >
+              <div className="font-semibold text-rose-200">
+                Overfitting Warning — Held-Out Validation Regressed
+              </div>
+              <p className="leading-relaxed">
+                {activeResult.overfitting_detail ??
+                  "Tune-split metrics improved while held-out validation metrics regressed."}
+              </p>
+            </div>
+          )}
+
+          {activeResult.split_deltas && (activeResult.split_deltas.tune || activeResult.split_deltas.validation) && (
+            <section className="grid grid-cols-1 md:grid-cols-2 gap-4" data-testid="split-deltas-section">
+              {(["tune", "validation"] as const).map((splitKey) => {
+                const list = activeResult.split_deltas?.[splitKey];
+                if (!list) return null;
+                return (
+                  <div key={splitKey} className="glass-card rounded-2xl p-4 space-y-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      {splitKey === "tune" ? "Tune Split Deltas" : "Held-Out Validation Deltas"}
+                    </h3>
+                    <div className="space-y-1 font-mono text-xs">
+                      {list
+                        .filter((d) => ["precision", "recall", "f1_score", "accuracy"].includes(d.metric))
+                        .map((d) => (
+                          <div key={d.metric} className="flex items-center justify-between text-slate-300">
+                            <span className="font-sans">{d.label}</span>
+                            <span>
+                              {d.v1_value === null ? "N/A" : `${(d.v1_value * 100).toFixed(1)}%`} →{" "}
+                              {d.v2_value === null ? "N/A" : `${(d.v2_value * 100).toFixed(1)}%`}
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
           {activeResult.llm_provenance && (
             <ProvenancePill label="Optimization Provider" provenance={activeResult.llm_provenance} />
           )}
 
           {/* Performance Comparison */}
-          <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            <div className="glass-card rounded-2xl p-5">
-              <h3 className="text-sm font-semibold text-slate-200 mb-3">
-                Genuine Metric Comparison (Same 12 Cases)
+          {activeResult.dataset_compatible === false ? (
+            <section
+              data-testid="metric-comparison-suppressed"
+              className="glass-card rounded-2xl p-6 border border-rose-500/35 bg-rose-500/5 space-y-2"
+            >
+              <h3 className="text-sm font-semibold text-rose-200 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                Comparison Suppressed
               </h3>
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead className="text-[10px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
-                    <tr>
-                      <th className="py-2 text-left">Metric</th>
-                      <th className="py-2 text-right">v{activeResult.source_version_number}</th>
-                      <th className="py-2 text-right">v{activeResult.generated_version_number}</th>
-                      <th className="py-2 text-right">Delta</th>
-                      <th className="py-2 text-left pl-3">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/60 font-mono">
-                    {activeResult.metric_deltas.map((d) => {
-                      const fmt = (val: number | null) => {
-                        if (val === null || val === undefined) return "N/A";
-                        if (d.metric === "average_latency_ms") return formatLatency(val);
-                        if (d.metric === "unsupported_claims_count") return String(val);
-                        if (d.metric === "evaluation_score" || d.metric === "evidence_completeness_rate")
-                          return `${val.toFixed(1)}%`;
-                        return `${(val * 100).toFixed(1)}%`;
-                      };
-                      const deltaText =
-                        d.percentage_point_change !== null
-                          ? `${d.percentage_point_change > 0 ? "+" : ""}${d.percentage_point_change.toFixed(1)} pp`
-                          : d.absolute_change !== null
-                          ? `${d.absolute_change > 0 ? "+" : ""}${d.absolute_change.toFixed(2)}`
-                          : "—";
-                      return (
-                        <tr key={d.metric}>
-                          <td className="py-2.5 text-slate-200 font-sans font-medium">
-                            {d.label}
-                          </td>
-                          <td className="py-2.5 text-right text-slate-400">{fmt(d.v1_value)}</td>
-                          <td className="py-2.5 text-right text-white font-semibold">
-                            {fmt(d.v2_value)}
-                          </td>
-                          <td className="py-2.5 text-right">{deltaText}</td>
-                          <td className="py-2.5 pl-3">
-                            {d.improved === true ? (
-                              <span className="inline-flex items-center gap-1 text-emerald-300">
-                                <TrendingUp className="w-3.5 h-3.5" />
-                                {d.note}
-                              </span>
-                            ) : d.improved === false ? (
-                              <span className="inline-flex items-center gap-1 text-rose-300">
-                                <TrendingDown className="w-3.5 h-3.5" />
-                                {d.note}
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-slate-400">
-                                <Minus className="w-3 h-3" />
-                                {d.note}
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+              <p className="text-xs text-rose-100/90 leading-relaxed">
+                Metric comparison and chart are suppressed because V1 and V2 were evaluated on
+                different dataset fingerprints. Their results cannot be compared reliably.
+              </p>
+            </section>
+          ) : (
+            <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <div className="glass-card rounded-2xl p-5">
+                <h3 className="text-sm font-semibold text-slate-200 mb-3">
+                  Genuine Metric Comparison
+                </h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="text-[10px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="py-2 text-left">Metric</th>
+                        <th className="py-2 text-right">v{activeResult.source_version_number}</th>
+                        <th className="py-2 text-right">v{activeResult.generated_version_number}</th>
+                        <th className="py-2 text-right">Delta</th>
+                        <th className="py-2 text-left pl-3">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60 font-mono">
+                      {activeResult.metric_deltas.map((d) => {
+                        const fmt = (val: number | null) => {
+                          if (val === null || val === undefined) return "N/A";
+                          if (d.metric === "average_latency_ms") return formatLatency(val);
+                          if (d.metric === "unsupported_claims_count") return String(val);
+                          if (d.metric === "evaluation_score" || d.metric === "evidence_completeness_rate")
+                            return `${val.toFixed(1)}%`;
+                          return `${(val * 100).toFixed(1)}%`;
+                        };
+                        const deltaText =
+                          d.percentage_point_change !== null
+                            ? `${d.percentage_point_change > 0 ? "+" : ""}${d.percentage_point_change.toFixed(1)} pp`
+                            : d.absolute_change !== null
+                            ? `${d.absolute_change > 0 ? "+" : ""}${d.absolute_change.toFixed(2)}`
+                            : "—";
+                        return (
+                          <tr key={d.metric}>
+                            <td className="py-2.5 text-slate-200 font-sans font-medium">
+                              {d.label}
+                            </td>
+                            <td className="py-2.5 text-right text-slate-400">{fmt(d.v1_value)}</td>
+                            <td className="py-2.5 text-right text-white font-semibold">
+                              {fmt(d.v2_value)}
+                            </td>
+                            <td className="py-2.5 text-right">{deltaText}</td>
+                            <td className="py-2.5 pl-3">
+                              {d.improved === true ? (
+                                <span className="inline-flex items-center gap-1 text-emerald-300">
+                                  <TrendingUp className="w-3.5 h-3.5" />
+                                  {d.note}
+                                </span>
+                              ) : d.improved === false ? (
+                                <span className="inline-flex items-center gap-1 text-rose-300">
+                                  <TrendingDown className="w-3.5 h-3.5" />
+                                  {d.note}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-slate-400">
+                                  <Minus className="w-3 h-3" />
+                                  {d.note}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </div>
 
-            <div className="glass-card rounded-2xl p-5">
-              <h3 className="text-sm font-semibold text-slate-200 mb-3">
-                v{activeResult.source_version_number} vs v{activeResult.generated_version_number} Chart (%)
-              </h3>
-              <div className="h-64">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={comparisonChartData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                    <XAxis dataKey="metric" tick={{ fill: "#cbd5e1", fontSize: 11 }} />
-                    <YAxis domain={[0, 100]} tick={{ fill: "#94a3b8", fontSize: 11 }} />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: "#0f172a",
-                        borderColor: "#334155",
-                        borderRadius: 8,
-                        fontSize: 12,
-                      }}
-                    />
-                    <Legend wrapperStyle={{ fontSize: 11 }} />
-                    <Bar
-                      dataKey={`v${activeResult.source_version_number}`}
-                      fill="#64748b"
-                      radius={[4, 4, 0, 0]}
-                    />
-                    <Bar
-                      dataKey={`v${activeResult.generated_version_number}`}
-                      fill="#22d3ee"
-                      radius={[4, 4, 0, 0]}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
+              <div className="glass-card rounded-2xl p-5">
+                <h3 className="text-sm font-semibold text-slate-200 mb-3">
+                  v{activeResult.source_version_number} vs v{activeResult.generated_version_number} Chart (%)
+                </h3>
+                <div className="h-64">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={comparisonChartData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                      <XAxis dataKey="metric" tick={{ fill: "#cbd5e1", fontSize: 11 }} />
+                      <YAxis domain={[0, 100]} tick={{ fill: "#94a3b8", fontSize: 11 }} />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: "#0f172a",
+                          borderColor: "#334155",
+                          borderRadius: 8,
+                          fontSize: 12,
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      <Bar
+                        dataKey={`v${activeResult.source_version_number}`}
+                        fill="#64748b"
+                        radius={[4, 4, 0, 0]}
+                      />
+                      <Bar
+                        dataKey={`v${activeResult.generated_version_number}`}
+                        fill="#22d3ee"
+                        radius={[4, 4, 0, 0]}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
+          )}
 
           {/* Diagnosis & Diff */}
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">

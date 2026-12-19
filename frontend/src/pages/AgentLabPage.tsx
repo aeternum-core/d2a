@@ -136,7 +136,7 @@ export function AgentLabPage() {
       setTraceFilter("all");
       pushToast({
         type: "success",
-        title: "12-case benchmark completed",
+        title: `${newRun.dataset_case_count}-case benchmark completed`,
         description: `Precision ${formatPercent(newRun.metrics.precision)}, Recall ${formatPercent(
           newRun.metrics.recall
         )}, F1 ${formatPercent(newRun.metrics.f1_score)}.`,
@@ -156,8 +156,8 @@ export function AgentLabPage() {
         <FlaskConical className="w-10 h-10 text-cyan-400 mx-auto" />
         <h2 className="text-xl font-bold text-white mt-4">No Agent Selected</h2>
         <p className="text-sm text-slate-400 mt-2 max-w-md mx-auto">
-          Create your first specialized AI agent in the Builder workspace to run the 12-case
-          benchmark and inspect execution traces.
+          Create your first specialized AI agent in the Builder workspace to run its benchmark
+          and inspect execution traces.
         </p>
         <button
           onClick={() => navigate("/builder")}
@@ -177,8 +177,19 @@ export function AgentLabPage() {
       d.id === selectedVersion?.agent_spec?.domain_id ||
       d.name.toLowerCase() === selectedAgent.domain.toLowerCase()
   );
-  const positiveLabel = agentDomainMeta?.label_positive ?? "Positive";
-  const negativeLabel = agentDomainMeta?.label_negative ?? "Negative";
+  const positiveLabel =
+    selectedVersion?.agent_spec?.custom_profile?.positive_label ??
+    agentDomainMeta?.label_positive ??
+    "Positive";
+  const negativeLabel =
+    selectedVersion?.agent_spec?.custom_profile?.negative_label ??
+    agentDomainMeta?.label_negative ??
+    "Negative";
+  const displayCaseCount =
+    activeRun?.dataset_case_count ??
+    agentDomainMeta?.dataset_case_count ??
+    (selectedVersion?.agent_spec?.custom_profile ? undefined : undefined);
+  const runCaseLabel = displayCaseCount ? `${displayCaseCount}-case` : "configured";
 
   // Version comparison chart data from real latest completed runs
   const versionComparisonData = selectedAgent.versions
@@ -240,7 +251,7 @@ export function AgentLabPage() {
             Agent Lab
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            {selectedAgent.name} · Execute the deterministic 12-case synthetic benchmark and
+            {selectedAgent.name} · Execute the deterministic {runCaseLabel} benchmark and
             inspect case-level traces.
           </p>
         </div>
@@ -276,12 +287,12 @@ export function AgentLabPage() {
             {running ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Running 12 Cases...
+                Running Benchmark...
               </>
             ) : (
               <>
                 <Play className="w-4 h-4" />
-                Run 12-Case Benchmark
+                {displayCaseCount ? `Run ${displayCaseCount}-Case Benchmark` : "Run Benchmark"}
               </>
             )}
           </button>
@@ -316,8 +327,8 @@ export function AgentLabPage() {
             No benchmark run recorded for v{selectedVersion?.version_number ?? 1}
           </h2>
           <p className="text-sm text-slate-400 mt-1.5 max-w-md mx-auto">
-            Click <strong className="text-slate-200">Run 12-Case Benchmark</strong> to execute all
-            deterministic tools against the labeled synthetic dataset and persist full traces.
+            Click <strong className="text-slate-200">{displayCaseCount ? `Run ${displayCaseCount}-Case Benchmark` : "Run Benchmark"}</strong> to execute all
+            allowlisted deterministic steps against the dataset and persist full traces.
           </p>
         </div>
       )}
@@ -325,6 +336,79 @@ export function AgentLabPage() {
       {metrics && activeRun && (
         <>
           <BenchmarkDisclosure />
+
+          {/* Dynamic Dataset Provenance, External Integration Disclosure & Split Summary */}
+          {(metrics.dataset_fingerprint || metrics.external_integration_disclosure || metrics.split_metrics) && (
+            <section className="glass-card rounded-2xl p-4 space-y-3" data-testid="run-provenance-panel">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  {metrics.dataset_source_type && (
+                    <span className={`px-2 py-0.5 rounded font-mono text-[10px] border ${
+                      metrics.dataset_source_type === "synthetic_generated"
+                        ? "bg-amber-500/15 text-amber-200 border-amber-500/40"
+                        : "bg-cyan-500/15 text-cyan-200 border-cyan-500/40"
+                    }`}>
+                      {metrics.dataset_source_type === "synthetic_generated"
+                        ? "synthetic_generated"
+                        : "user_uploaded"}
+                    </span>
+                  )}
+                  {metrics.dataset_fingerprint?.sha256 && (
+                    <span className="px-2 py-0.5 rounded font-mono text-[10px] bg-slate-900 text-slate-300 border border-slate-700">
+                      SHA-256: {metrics.dataset_fingerprint.sha256.slice(0, 12)}…
+                    </span>
+                  )}
+                </div>
+                {metrics.split_metrics && (
+                  <span className="text-[11px] font-mono text-slate-400">
+                    tune: {metrics.split_metrics.tune_case_count} · validation:{" "}
+                    {metrics.split_metrics.validation_case_count}
+                  </span>
+                )}
+              </div>
+
+              {metrics.external_integration_disclosure && (
+                <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-200">
+                  {metrics.external_integration_disclosure}
+                </div>
+              )}
+
+              {metrics.split_metrics && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                  <div className="rounded-lg bg-slate-900/70 border border-slate-800 p-3">
+                    <div className="text-[10px] uppercase tracking-wider text-cyan-400 font-semibold">
+                      Tune Split ({metrics.split_metrics.tune_case_count} cases)
+                    </div>
+                    {metrics.split_metrics.tune ? (
+                      <div className="mt-1 font-mono text-slate-200 flex flex-wrap gap-3">
+                        <span>P: {formatPercent(metrics.split_metrics.tune.precision)}</span>
+                        <span>R: {formatPercent(metrics.split_metrics.tune.recall)}</span>
+                        <span>F1: {formatPercent(metrics.split_metrics.tune.f1_score)}</span>
+                      </div>
+                    ) : (
+                      <div className="mt-1 text-slate-500">No tune cases.</div>
+                    )}
+                  </div>
+                  <div className="rounded-lg bg-slate-900/70 border border-slate-800 p-3">
+                    <div className="text-[10px] uppercase tracking-wider text-emerald-400 font-semibold">
+                      Held-Out Validation Split ({metrics.split_metrics.validation_case_count} cases)
+                    </div>
+                    {metrics.split_metrics.validation ? (
+                      <div className="mt-1 font-mono text-slate-200 flex flex-wrap gap-3">
+                        <span>P: {formatPercent(metrics.split_metrics.validation.precision)}</span>
+                        <span>R: {formatPercent(metrics.split_metrics.validation.recall)}</span>
+                        <span>F1: {formatPercent(metrics.split_metrics.validation.f1_score)}</span>
+                      </div>
+                    ) : (
+                      <div className="mt-1 text-amber-300/90">
+                        {metrics.split_metrics.generalization_disclosure ?? "No held-out validation split."}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
 
           {/* Metric Cards */}
           <section className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3.5">
@@ -621,7 +705,11 @@ export function AgentLabPage() {
                               {trace.case_id}
                             </td>
                             <td className="py-3 px-4 text-slate-200">
-                              {String(trace.input_summary.location_name ?? trace.location_id)}
+                              {String(
+                                trace.input_summary.entity_display_name ??
+                                  trace.input_summary.location_name ??
+                                  trace.location_id
+                              )}
                             </td>
                             <td className="py-3 px-4 font-mono text-xs">
                               {trace.ground_truth ? (

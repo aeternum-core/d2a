@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from app.config import get_settings
 from app.db.session import DatabaseConfigurationError, init_schema_from_sql
 from app.domains.bootstrap import init_app_registry
-from app.routers import agents, domains, health, optimize, runs
+from app.routers import agents, custom_agents, domains, health, optimize, runs
 from app.utils.logging import configure_logging, get_logger
 
 settings = get_settings()
@@ -102,6 +102,7 @@ async def unhandled_exception_handler(_request: Request, exc: Exception):
 
 app.include_router(health.router)
 app.include_router(domains.router)
+app.include_router(custom_agents.router)
 app.include_router(agents.router)
 app.include_router(runs.router)
 app.include_router(optimize.router)

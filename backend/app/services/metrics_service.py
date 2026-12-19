@@ -207,3 +207,184 @@ def compute_metric_deltas(
             )
         )
     return deltas
+
+
+METRIC_DIRECTIONS: dict[str, bool] = {
+    "precision": True,
+    "recall": True,
+    "f1_score": True,
+    "accuracy": True,
+    "evaluation_score": True,
+    "task_completion_rate": True,
+    "evidence_completeness_rate": True,
+    "unsupported_claims_count": False,
+    "average_latency_ms": False,
+}
+
+MIN_SPLIT_CASES_FOR_OVERFIT_CHECK = 2
+
+
+def calculate_split_metrics(
+    traces: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute separate tune and validation metrics without leaking across splits."""
+    tune_traces = [
+        t for t in traces if (t.get("input_summary") or {}).get("split") == "tune"
+    ]
+    val_traces = [
+        t for t in traces if (t.get("input_summary") or {}).get("split") == "validation"
+    ]
+    has_holdout = len(val_traces) > 0
+
+    result: dict[str, Any] = {
+        "has_holdout": has_holdout,
+        "tune_case_count": len(tune_traces),
+        "validation_case_count": len(val_traces),
+        "tune": calculate_metrics(tune_traces).model_dump() if tune_traces else None,
+        "validation": calculate_metrics(val_traces).model_dump() if val_traces else None,
+    }
+    if not has_holdout:
+        result["generalization_disclosure"] = (
+            "No held-out validation split present; metrics reflect single-split in-sample verification only."
+        )
+    elif len(val_traces) < MIN_SPLIT_CASES_FOR_OVERFIT_CHECK:
+        result["generalization_disclosure"] = (
+            f"Validation split has only {len(val_traces)} case(s) (< {MIN_SPLIT_CASES_FOR_OVERFIT_CHECK}); "
+            "insufficient sample size for overfitting detection."
+        )
+    else:
+        result["generalization_disclosure"] = (
+            f"Separate tune ({len(tune_traces)} case(s)) and held-out validation ({len(val_traces)} case(s)) "
+            "metrics computed independently."
+        )
+    return result
+
+
+def _extract_fingerprint_sha(metrics: dict[str, Any]) -> str | None:
+    fp = metrics.get("dataset_fingerprint")
+    if isinstance(fp, dict):
+        sha = fp.get("sha256")
+        if isinstance(sha, str) and sha.strip():
+            return sha.strip()
+    elif isinstance(fp, str) and fp.strip():
+        return fp.strip()
+    return None
+
+
+def check_dataset_compatibility(
+    v1_metrics: dict[str, Any],
+    v2_metrics: dict[str, Any],
+) -> tuple[bool | None, str]:
+    """Compare dataset fingerprints strictly without inferring from counts or names.
+
+    Returns tri-state:
+    - (True, detail): both SHA-256 fingerprints exist and match exactly.
+    - (False, detail): both fingerprints exist and differ (incompatible comparison).
+    - (None, detail): one or both fingerprints unavailable (unverified legacy comparison).
+    """
+    fp1 = _extract_fingerprint_sha(v1_metrics)
+    fp2 = _extract_fingerprint_sha(v2_metrics)
+    if fp1 is None or fp2 is None:
+        return (
+            None,
+            "Dataset compatibility could not be verified because one or both runs lack a canonical SHA-256 dataset fingerprint.",
+        )
+    if fp1 == fp2:
+        return (
+            True,
+            f"Verified same-dataset comparison (SHA-256 {fp1[:12]}…).",
+        )
+    return (
+        False,
+        f"Dataset mismatch: v1 fingerprint ({fp1[:12]}…) differs from v2 fingerprint ({fp2[:12]}…); "
+        "same-dataset metric deltas and overfitting checks are suppressed.",
+    )
+
+
+def compute_split_deltas(
+    v1_metrics: dict[str, Any],
+    v2_metrics: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute separate tune and validation V1->V2 deltas (suppressed on dataset mismatch)."""
+    compat, _detail = check_dataset_compatibility(v1_metrics, v2_metrics)
+    if compat is False:
+        return {"tune": None, "validation": None}
+
+    v1_splits = v1_metrics.get("split_metrics") or {}
+    v2_splits = v2_metrics.get("split_metrics") or {}
+
+    v1_tune = v1_splits.get("tune")
+    v2_tune = v2_splits.get("tune")
+    v1_val = v1_splits.get("validation")
+    v2_val = v2_splits.get("validation")
+
+    return {
+        "tune": [d.model_dump() for d in compute_metric_deltas(v1_tune, v2_tune)]
+        if (v1_tune and v2_tune)
+        else None,
+        "validation": [d.model_dump() for d in compute_metric_deltas(v1_val, v2_val)]
+        if (v1_val and v2_val)
+        else None,
+    }
+
+
+def evaluate_overfitting_signal(
+    v1_metrics: dict[str, Any],
+    v2_metrics: dict[str, Any],
+    *,
+    min_cases_per_split: int = MIN_SPLIT_CASES_FOR_OVERFIT_CHECK,
+) -> tuple[bool, str]:
+    """Flag overfitting ONLY when tune improved AND validation regressed on comparable metrics.
+
+    Never flags overfitting solely because absolute tune and validation scores differ,
+    and never treats incompatible datasets as comparable evidence.
+    """
+    compat, compat_detail = check_dataset_compatibility(v1_metrics, v2_metrics)
+    if compat is False:
+        return False, f"Overfitting check skipped: {compat_detail}"
+
+    v1_splits = v1_metrics.get("split_metrics") or {}
+    v2_splits = v2_metrics.get("split_metrics") or {}
+
+    v1_tune = v1_splits.get("tune")
+    v2_tune = v2_splits.get("tune")
+    v1_val = v1_splits.get("validation")
+    v2_val = v2_splits.get("validation")
+
+    if not (v1_tune and v2_tune and v1_val and v2_val):
+        return False, "Overfitting check skipped: held-out validation split unavailable in one or both versions."
+
+    if (
+        v2_tune.get("completed_cases", 0) < min_cases_per_split
+        or v2_val.get("completed_cases", 0) < min_cases_per_split
+    ):
+        return (
+            False,
+            f"Overfitting check skipped: fewer than {min_cases_per_split} completed cases in tune or validation split.",
+        )
+
+    regressed_metrics: list[str] = []
+    for metric_key in ("f1_score", "precision", "recall", "accuracy"):
+        higher_is_better = METRIC_DIRECTIONS[metric_key]
+        t1 = v1_tune.get(metric_key)
+        t2 = v2_tune.get(metric_key)
+        w1 = v1_val.get(metric_key)
+        w2 = v2_val.get(metric_key)
+        if None in (t1, t2, w1, w2):
+            continue
+        tune_delta = float(t2) - float(t1)
+        val_delta = float(w2) - float(w1)
+        tune_improved = tune_delta > 0 if higher_is_better else tune_delta < 0
+        val_regressed = val_delta < 0 if higher_is_better else val_delta > 0
+        if tune_improved and val_regressed:
+            regressed_metrics.append(
+                f"{metric_key} (tune {t1:.2f}->{t2:.2f}, validation {w1:.2f}->{w2:.2f})"
+            )
+
+    if regressed_metrics:
+        return (
+            True,
+            "Potential overfitting detected — tune improved while held-out validation regressed: "
+            + "; ".join(regressed_metrics),
+        )
+    return False, "No overfitting regression detected across comparable tune and held-out validation metrics."

@@ -65,7 +65,7 @@ def evaluate_trace_criteria(
             else:
                 # Always confirm no spurious unsupported flags when data is complete
                 applicable = False
-                reason = "Not applicable — all critical hydraulic inputs were present."
+                reason = "Not applicable — all critical domain inputs were present."
 
         elif c_type == "schema_valid":
             required_keys = cfg.get(

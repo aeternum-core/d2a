@@ -21,6 +21,12 @@ import { StatusBadge } from "../components/StatusBadge";
 import { ProvenancePill } from "../components/ProvenancePill";
 import { ThresholdControls } from "../components/ThresholdControls";
 import { BenchmarkDisclosure } from "../components/BenchmarkDisclosure";
+import { CustomSpecReview } from "../components/CustomSpecReview";
+import { DatasetSourcePanel } from "../components/DatasetSourcePanel";
+import type {
+  DatasetValidationResult,
+  DraftSpecResponse,
+} from "../types/api";
 
 const BUILD_STAGES = [
   { id: "understand_domain", label: "Understand Domain" },
@@ -82,6 +88,23 @@ export function BuilderPage() {
     pushToast,
   } = useApp();
 
+  const [builderTab, setBuilderTab] = useState<"custom" | "registered">("custom");
+
+  // Custom / Any-Domain state
+  const [customProblem, setCustomProblem] = useState("");
+  const [customDomainName, setCustomDomainName] = useState("");
+  const [customDesiredOutcomes, setCustomDesiredOutcomes] = useState("");
+  const [customConstraints, setCustomConstraints] = useState("");
+  const [drafting, setDrafting] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const [draftSpec, setDraftSpec] = useState<DraftSpecResponse | null>(null);
+  const [customAgentName, setCustomAgentName] = useState("");
+  const [customParamValues, setCustomParamValues] = useState<Record<string, unknown>>({});
+  const [customParamErrors, setCustomParamErrors] = useState<Record<string, string>>({});
+  const [validatedDataset, setValidatedDataset] = useState<DatasetValidationResult | null>(null);
+  const [buildingCustom, setBuildingCustom] = useState(false);
+
+  // Registered Reference Domain state (preserved unchanged)
   const [problemDescription, setProblemDescription] = useState("");
   const [agentName, setAgentName] = useState("");
   const [thresholdValues, setThresholdValues] = useState<Record<string, unknown>>({});
@@ -191,6 +214,119 @@ export function BuilderPage() {
     }
   };
 
+  const handleDraftCustomSpec = async () => {
+    if (customProblem.trim().length < 15) {
+      setDraftError("Please describe your problem in at least 15 characters.");
+      return;
+    }
+    setDrafting(true);
+    setDraftError(null);
+    setDraftSpec(null);
+    setValidatedDataset(null);
+    setCustomParamErrors({});
+    try {
+      const drafted = await api.draftCustomSpec({
+        problem_description: customProblem.trim(),
+        domain_name: customDomainName.trim() || undefined,
+        desired_outcomes: customDesiredOutcomes.trim() || undefined,
+        constraints: customConstraints.trim() || undefined,
+      });
+      setDraftSpec(drafted);
+      setCustomAgentName(drafted.agent_spec.agent_name);
+      const defaults: Record<string, unknown> = {};
+      for (const p of drafted.custom_profile.parameters ?? []) {
+        defaults[p.key] = p.default;
+      }
+      setCustomParamValues(defaults);
+    } catch (err) {
+      setDraftError(err instanceof Error ? err.message : "Failed to generate draft specification.");
+    } finally {
+      setDrafting(false);
+    }
+  };
+
+  const handleCustomParamChange = (key: string, value: unknown) => {
+    setCustomParamValues((prev) => ({ ...prev, [key]: value }));
+    setCustomParamErrors((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const handleResetCustomParams = () => {
+    if (!draftSpec) return;
+    const defaults: Record<string, unknown> = {};
+    for (const p of draftSpec.custom_profile.parameters ?? []) {
+      defaults[p.key] = p.default;
+    }
+    setCustomParamValues(defaults);
+    setCustomParamErrors({});
+  };
+
+  const handleBuildCustomAgent = async () => {
+    if (!draftSpec) {
+      setDraftError("Generate a draft specification first.");
+      return;
+    }
+    if (!validatedDataset || !validatedDataset.execution_ready) {
+      setDraftError("A validated, execution-ready dataset is required before building.");
+      return;
+    }
+    const paramFields: ThresholdFieldSpec[] = (draftSpec.custom_profile.parameters ?? []).map((p) => ({
+      key: p.key,
+      label: p.label,
+      description: p.description ?? "",
+      type: p.param_type,
+      configurable: true,
+      default: p.default,
+      minimum: p.minimum ?? null,
+      maximum: p.maximum ?? null,
+      enum_values: p.enum_values ?? null,
+    }));
+    const pErrors = validateThresholds(paramFields, customParamValues);
+    if (Object.keys(pErrors).length > 0) {
+      setCustomParamErrors(pErrors);
+      setDraftError("Please fix the highlighted parameter values.");
+      return;
+    }
+
+    const overrides: Record<string, unknown> = {};
+    for (const p of draftSpec.custom_profile.parameters ?? []) {
+      if (customParamValues[p.key] !== p.default) {
+        overrides[p.key] = customParamValues[p.key];
+      }
+    }
+
+    setBuildingCustom(true);
+    setDraftError(null);
+    try {
+      const built = await api.buildCustomAgent({
+        problemDescription: customProblem.trim(),
+        agentName: customAgentName.trim() || draftSpec.agent_spec.agent_name,
+        agentDomain: draftSpec.agent_spec.domain,
+        customProfile: draftSpec.custom_profile,
+        datasetBundle: validatedDataset,
+        parameterOverrides: overrides,
+      });
+      setResult(built);
+      await refreshAgents();
+      setSelectedAgentId(built.agent.id);
+      pushToast({
+        type: "success",
+        title: `Built ${built.agent.name} v1`,
+        description: `Compiled ${built.agent_spec.selected_tools.length} allowlisted capability steps with validated dataset.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to build custom agent.";
+      setDraftError(msg);
+      pushToast({ type: "error", title: "Custom agent build failed", description: msg });
+    } finally {
+      setBuildingCustom(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -204,9 +340,8 @@ export function BuilderPage() {
             Agent Builder
           </h1>
           <p className="text-sm text-slate-400 mt-1 max-w-2xl">
-            Choose a registered domain and describe your real-world problem in natural language.
-            The Master Agent compiles it into an executable AgentSpec v1 using allowlisted
-            deterministic tools and machine-evaluable criteria.
+            Describe any problem in plain English to generate a declarative custom agent using
+            reusable allowlisted capabilities, or choose a registered reference domain.
           </p>
         </div>
         {result && (
@@ -220,6 +355,195 @@ export function BuilderPage() {
         )}
       </div>
 
+      {/* Primary Builder Mode Tabs */}
+      <div
+        role="tablist"
+        aria-label="Builder mode"
+        className="flex flex-wrap gap-2 border-b border-slate-800 pb-3"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={builderTab === "custom"}
+          onClick={() => {
+            if (builderTab !== "custom") {
+              setBuilderTab("custom");
+              setResult(null);
+              setError(null);
+            }
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${
+            builderTab === "custom"
+              ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/50"
+              : "bg-slate-900/60 text-slate-400 border-slate-800 hover:text-slate-200"
+          }`}
+        >
+          <Sparkles className="w-4 h-4" />
+          Create Custom Agent (Any Domain)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={builderTab === "registered"}
+          onClick={() => {
+            if (builderTab !== "registered") {
+              setBuilderTab("registered");
+              setResult(null);
+              setDraftError(null);
+            }
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${
+            builderTab === "registered"
+              ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/50"
+              : "bg-slate-900/60 text-slate-400 border-slate-800 hover:text-slate-200"
+          }`}
+        >
+          <Layers className="w-4 h-4" />
+          Registered Reference Domains
+        </button>
+      </div>
+
+      {builderTab === "custom" && (
+        <div className="space-y-6">
+          <section className="glass-card rounded-2xl p-5 sm:p-6 space-y-4">
+            <h2 className="text-sm font-semibold text-slate-100">
+              1. Describe Your Problem in Plain English
+            </h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input
+                type="text"
+                aria-label="Optional domain name"
+                value={customDomainName}
+                onChange={(e) => setCustomDomainName(e.target.value)}
+                placeholder="Optional domain name (e.g., Library Inventory)"
+                className="w-full rounded-lg bg-slate-950/70 border border-slate-700/80 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+              />
+              <input
+                type="text"
+                aria-label="Optional desired outcomes"
+                value={customDesiredOutcomes}
+                onChange={(e) => setCustomDesiredOutcomes(e.target.value)}
+                placeholder="Optional desired outcomes"
+                className="w-full rounded-lg bg-slate-950/70 border border-slate-700/80 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+            <textarea
+              id="custom-problem-input"
+              aria-label="Custom problem description"
+              rows={4}
+              value={customProblem}
+              onChange={(e) => setCustomProblem(e.target.value)}
+              placeholder="Example: I want an AI agent that helps a college library monitor book availability, identify frequently requested unavailable books, detect inventory discrepancies, and recommend restocking priorities."
+              className="w-full rounded-xl bg-slate-950/75 border border-slate-700/80 p-4 text-sm text-slate-100 placeholder:text-slate-500 leading-relaxed focus:outline-none focus:border-cyan-500"
+            />
+            <input
+              type="text"
+              aria-label="Optional constraints"
+              value={customConstraints}
+              onChange={(e) => setCustomConstraints(e.target.value)}
+              placeholder="Optional constraints or safety requirements"
+              className="w-full rounded-lg bg-slate-950/70 border border-slate-700/80 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+            />
+
+            {draftError && (
+              <div
+                role="alert"
+                className="rounded-lg bg-rose-500/10 border border-rose-500/35 px-4 py-3 text-sm text-rose-200 flex items-start gap-2.5"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{draftError}</span>
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={drafting}
+                onClick={() => void handleDraftCustomSpec()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-60 text-white font-semibold text-sm transition-all"
+              >
+                {drafting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Generating Draft Spec...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    Generate Draft Specification
+                  </>
+                )}
+              </button>
+            </div>
+          </section>
+
+          {draftSpec && (
+            <>
+              <section className="glass-card rounded-2xl p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    2. Review Draft Specification
+                  </h2>
+                  {draftSpec.llm_provenance && (
+                    <ProvenancePill label="Draft Provider" provenance={draftSpec.llm_provenance} />
+                  )}
+                </div>
+                <CustomSpecReview
+                  agentName={customAgentName}
+                  onAgentNameChange={setCustomAgentName}
+                  domainName={draftSpec.agent_spec.domain}
+                  profile={draftSpec.custom_profile}
+                  parameterValues={customParamValues}
+                  parameterErrors={customParamErrors}
+                  onParameterChange={handleCustomParamChange}
+                  onResetParameters={handleResetCustomParams}
+                />
+              </section>
+
+              <section className="glass-card rounded-2xl p-5 sm:p-6 space-y-4">
+                <h2 className="text-sm font-semibold text-slate-100">
+                  3. Supply Data or Generate Synthetic Test Cases
+                </h2>
+                <DatasetSourcePanel
+                  profile={draftSpec.custom_profile}
+                  problemDescription={customProblem}
+                  validatedDataset={validatedDataset}
+                  onValidatedChange={setValidatedDataset}
+                />
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-800">
+                  <div className="text-xs text-slate-400">
+                    {validatedDataset?.execution_ready
+                      ? `Ready to build with ${validatedDataset.total_rows} validated case(s).`
+                      : "Validate an execution-ready dataset (zero invalid rows) to enable Build."}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={buildingCustom || !validatedDataset?.execution_ready}
+                    onClick={() => void handleBuildCustomAgent()}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 font-semibold text-sm transition-colors shrink-0"
+                  >
+                    {buildingCustom ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        Saving Agent v1...
+                      </>
+                    ) : (
+                      <>
+                        <Cpu className="w-4 h-4" />
+                        Build & Save Agent v1
+                      </>
+                    )}
+                  </button>
+                </div>
+              </section>
+            </>
+          )}
+        </div>
+      )}
+
+      {builderTab === "registered" && (
+        <div className="space-y-6">
       {/* Dynamic Domain Selector */}
       <section className="glass-card rounded-2xl p-5 sm:p-6 space-y-4">
         <div className="flex items-center justify-between gap-3">
@@ -458,6 +782,8 @@ export function BuilderPage() {
           </button>
         </div>
       </section>
+        </div>
+      )}
 
       {/* Output Section */}
       {!result && !building && (

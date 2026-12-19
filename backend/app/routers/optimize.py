@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
+from app.custom_agent.schemas import CustomSpecError
 from app.db.repository import D2ARepository
 from app.db.session import get_db
 from app.domains.bootstrap import get_app_registry
@@ -16,7 +17,9 @@ from app.domains.contracts import (
     ToolValidationError,
 )
 from app.master_agent.graph import build_optimization_graph
+from app.master_agent.optimizer import optimize_custom_spec
 from app.models.schemas import (
+    AgentSpec,
     ConfigDiffEntry,
     FailureDiagnosis,
     OptimizeRequest,
@@ -25,7 +28,13 @@ from app.models.schemas import (
 from app.services.execution_service import execute_benchmark_for_version
 from app.services.idempotency_service import get_idempotency_store
 from app.services.llm_service import LLMConfigurationError, LLMInvocationError, LLMService
-from app.services.metrics_service import compute_metric_deltas
+from app.services.metrics_service import (
+    calculate_metrics,
+    check_dataset_compatibility,
+    compute_metric_deltas,
+    compute_split_deltas,
+    evaluate_overfitting_signal,
+)
 from app.services.trace_service import serialize_trace
 from app.utils.logging import get_logger, log_event
 
@@ -76,7 +85,7 @@ def optimize_agent(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 f"Version v{source_version.version_number} has no completed benchmark run yet. "
-                "Run the 12-case benchmark in Agent Lab before optimizing."
+                "Run the benchmark in Agent Lab before optimizing."
             ),
         )
 
@@ -100,9 +109,130 @@ def optimize_agent(
         for c in source_version.evaluation_criteria
     ]
 
-    registry = getattr(request.app.state, "domain_registry", None) or get_app_registry()
     source_spec_dict = source_version.agent_spec or {}
     source_du = source_version.domain_understanding if isinstance(source_version.domain_understanding, dict) else {}
+    parsed_source_spec = AgentSpec.model_validate(source_spec_dict)
+
+    # Branch cleanly for declarative custom_spec agents (strict blind tune-only isolation)
+    if parsed_source_spec.spec_mode == "custom_spec":
+        tune_traces = [
+            t for t in v1_traces if (t.get("input_summary") or {}).get("split") == "tune"
+        ]
+        if not tune_traces:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "No eligible 'tune' split traces exist for this custom agent run. "
+                    "Assign at least one case to split='tune' before optimizing (validation cases are never used for tuning)."
+                ),
+            )
+        has_validation_split = any(
+            (t.get("input_summary") or {}).get("split") == "validation" for t in v1_traces
+        )
+        tune_only_metrics = calculate_metrics(tune_traces).model_dump()
+        llm_service = LLMService()
+        try:
+            (
+                diagnosis,
+                v2_spec_obj,
+                config_diff,
+                change_summary,
+                no_change,
+                execution_mode,
+                llm_notice,
+                provenance,
+            ) = optimize_custom_spec(
+                v1_spec=parsed_source_spec,
+                next_version_number=source_version.version_number + 1,
+                tune_metrics=tune_only_metrics,
+                tune_traces=tune_traces,
+                feedback_text=payload.feedback,
+                llm_service=llm_service,
+            )
+        except (CustomSpecError, ValueError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except LLMConfigurationError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except LLMInvocationError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+        v2_du = dict(source_du)
+        if "llm_provenance" in v2_du:
+            v2_du["creation_llm_provenance"] = v2_du.get("creation_llm_provenance") or v2_du["llm_provenance"]
+        v2_du["llm_provenance"] = provenance
+
+        v2_version, _ = repo.create_new_version(
+            agent_id=agent_id,
+            parent_version_id=source_version.id,
+            agent_spec=v2_spec_obj.model_dump(),
+            domain_understanding=v2_du,
+            criteria=source_criteria,
+            change_summary=change_summary,
+            execution_mode=execution_mode,
+        )
+        v2_version = repo.get_version(agent_id, v2_version.id)
+        assert v2_version is not None
+
+        v2_run, _ = execute_benchmark_for_version(
+            repo=repo,
+            agent_id=agent_id,
+            version=v2_version,
+            run_type="optimization_eval",
+        )
+        workflow_steps = ["load_tune_traces", "diagnose_failures", "propose_custom_v2", "run_v2_tests"]
+        feedback_event = repo.create_feedback_event(
+            agent_id=agent_id,
+            source_version_id=source_version.id,
+            generated_version_id=v2_version.id,
+            feedback_text=payload.feedback,
+            diagnosis=diagnosis.model_dump(),
+            proposed_changes={
+                "change_summary": change_summary,
+                "config_diff": [d.model_dump() for d in config_diff],
+                "no_change_justified": no_change,
+                "optimization_scope": "blind_tune_only" if has_validation_split else "single_split_in_sample",
+                "llm_provenance": provenance,
+            },
+        )
+        v1_metrics = v1_run.metrics or {}
+        v2_metrics = v2_run.metrics or {}
+        dataset_compatible, dataset_compat_detail = check_dataset_compatibility(v1_metrics, v2_metrics)
+        deltas = [] if dataset_compatible is False else compute_metric_deltas(v1_metrics, v2_metrics)
+        split_deltas = compute_split_deltas(v1_metrics, v2_metrics)
+        overfit_flag, overfit_detail = evaluate_overfitting_signal(v1_metrics, v2_metrics)
+        resp = OptimizeResponse(
+            feedback_event_id=feedback_event.id,
+            agent_id=agent_id,
+            source_version_id=source_version.id,
+            source_version_number=source_version.version_number,
+            generated_version_id=v2_version.id,
+            generated_version_number=v2_version.version_number,
+            v1_run_id=v1_run.id,
+            v2_run_id=v2_run.id,
+            failure_diagnosis=diagnosis,
+            v1_config=source_version.agent_spec,
+            v2_config=v2_spec_obj.model_dump(),
+            config_diff=config_diff,
+            change_summary=change_summary,
+            v1_metrics=v1_metrics,
+            v2_metrics=v2_metrics,
+            metric_deltas=deltas,
+            execution_mode=execution_mode,
+            llm_mode_notice=llm_notice,
+            llm_provenance=provenance,
+            workflow_steps_executed=workflow_steps,
+            no_change_justified=no_change,
+            optimization_scope="blind_tune_only" if has_validation_split else "single_split_in_sample",
+            split_deltas=split_deltas,
+            overfitting_warning=overfit_flag,
+            overfitting_detail=overfit_detail,
+            dataset_compatible=dataset_compatible,
+            dataset_compatibility_detail=dataset_compat_detail,
+        )
+        idem_store.set(scope, eff_key, resp.model_dump(mode="json"))
+        return resp
+
+    registry = getattr(request.app.state, "domain_registry", None) or get_app_registry()
     try:
         bundle = registry.resolve_for_agent(
             domain_id=source_spec_dict.get("domain_id") or source_du.get("domain_id"),
@@ -205,7 +335,8 @@ def optimize_agent(
 
     v1_metrics = v1_run.metrics or {}
     v2_metrics = v2_run.metrics or {}
-    deltas = compute_metric_deltas(v1_metrics, v2_metrics)
+    dataset_compatible, dataset_compat_detail = check_dataset_compatibility(v1_metrics, v2_metrics)
+    deltas = [] if dataset_compatible is False else compute_metric_deltas(v1_metrics, v2_metrics)
 
     log_event(
         logger,
@@ -242,6 +373,8 @@ def optimize_agent(
         llm_provenance=provenance,
         workflow_steps_executed=workflow_steps,
         no_change_justified=no_change,
+        dataset_compatible=dataset_compatible,
+        dataset_compatibility_detail=dataset_compat_detail,
     )
     idem_store.set(scope, eff_key, resp.model_dump(mode="json"))
     return resp

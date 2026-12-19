@@ -178,6 +178,181 @@ export interface WorkflowStepSpec {
   required: boolean;
 }
 
+export interface FieldDefinition {
+  name: string;
+  label: string;
+  field_type: "number" | "integer" | "string" | "boolean" | "enum" | "array";
+  required: boolean;
+  description?: string;
+  minimum?: number | null;
+  maximum?: number | null;
+  enum_values?: (string | number)[] | null;
+}
+
+export interface ParameterDefinition {
+  key: string;
+  label: string;
+  param_type: "number" | "integer" | "boolean" | "enum";
+  default: number | boolean | string;
+  minimum?: number | null;
+  maximum?: number | null;
+  enum_values?: (string | number)[] | null;
+  description?: string;
+}
+
+export interface RatioDefinition {
+  name: string;
+  numerator: string;
+  denominator: string;
+  operation: "ratio" | "difference";
+  description?: string;
+}
+
+export interface DeclarativeRule {
+  rule_id: string;
+  description: string;
+  field: string;
+  operator:
+    | "gt"
+    | "gte"
+    | "lt"
+    | "lte"
+    | "eq"
+    | "ne"
+    | "in"
+    | "is_missing"
+    | "ratio_gte"
+    | "ratio_lte";
+  compare_param?: string | null;
+  compare_value?: number | boolean | string | (string | number)[] | null;
+  compare_field?: string | null;
+  effect: "flag_positive" | "flag_uncertainty" | "add_finding" | "suppress_if_missing";
+  priority_label?: string;
+}
+
+export interface CapabilityStep {
+  step_id: string;
+  order: number;
+  capability_id:
+    | "validate_schema"
+    | "check_missing_and_uncertainty"
+    | "compute_numeric_ratios"
+    | "evaluate_declarative_rules"
+    | "evaluate_rubric"
+    | "generate_structured_report";
+  depends_on: string[];
+  config?: Record<string, unknown>;
+}
+
+export interface CustomSpecProfile {
+  schema_version?: string;
+  entity_id_field: string;
+  entity_name_field?: string;
+  target_label_field: string;
+  positive_label: string;
+  negative_label: string;
+  input_fields: FieldDefinition[];
+  output_fields: FieldDefinition[];
+  parameters: ParameterDefinition[];
+  ratio_definitions?: RatioDefinition[];
+  rules: DeclarativeRule[];
+  capabilities_plan: CapabilityStep[];
+  unsupported_requirements: string[];
+  external_integration_disclosure: string;
+  dataset_disclosure: string;
+}
+
+export interface DraftSpecRequest {
+  problem_description: string;
+  domain_name?: string;
+  agent_name?: string;
+  desired_outcomes?: string;
+  constraints?: string;
+}
+
+export interface DraftSpecResponse {
+  agent_spec: AgentSpec;
+  custom_profile: CustomSpecProfile;
+  unsupported_requirements: string[];
+  external_integration_disclosure: string;
+  execution_mode: string;
+  llm_mode_notice: string;
+  llm_provenance?: LLMProvenance | null;
+}
+
+export interface DatasetRowError {
+  row_index: number;
+  case_id?: string | null;
+  field?: string | null;
+  error_type: string;
+  message: string;
+}
+
+export interface DatasetCaseRecord {
+  row_index: number;
+  case_id: string;
+  valid: boolean;
+  raw_record: Record<string, unknown>;
+  normalized_record: Record<string, unknown>;
+  display_record: Record<string, unknown>;
+  label: boolean | null;
+  split: "tune" | "validation" | null;
+  missing_fields: string[];
+  errors: DatasetRowError[];
+}
+
+export interface DatasetValidationResult {
+  source_format: "csv" | "json";
+  source_type: "user_uploaded" | "synthetic_generated";
+  schema_version: string;
+  raw_payload: string;
+  total_rows: number;
+  valid_rows: number;
+  invalid_rows: number;
+  columns_detected: string[];
+  execution_ready: boolean;
+  dataset_fingerprint: string;
+  split_counts: Record<string, number>;
+  split_strategy: string;
+  split_disclosure: string;
+  rows: DatasetCaseRecord[];
+  errors: DatasetRowError[];
+  disclosure: string;
+}
+
+export interface ValidateDatasetRequest {
+  raw_payload: string;
+  source_format: "csv" | "json";
+  custom_profile: CustomSpecProfile;
+  source_type?: "user_uploaded" | "synthetic_generated";
+  auto_assign_splits?: boolean;
+}
+
+export interface GenerateDatasetRequest {
+  custom_profile: CustomSpecProfile;
+  case_count?: number;
+  problem_description?: string;
+}
+
+export interface DatasetFingerprint {
+  sha256: string;
+  schema_version?: string;
+  case_count?: number;
+  source_type?: "user_uploaded" | "synthetic_generated" | string;
+  split_counts?: Record<string, number>;
+  split_strategy?: string;
+  split_disclosure?: string;
+}
+
+export interface SplitMetrics {
+  has_holdout: boolean;
+  tune_case_count: number;
+  validation_case_count: number;
+  tune: ExecutionMetrics | null;
+  validation: ExecutionMetrics | null;
+  generalization_disclosure?: string;
+}
+
 export interface AgentSpec {
   agent_name: string;
   domain: string;
@@ -196,6 +371,8 @@ export interface AgentSpec {
   safety_requirements: string[];
   input_schema: Record<string, unknown>;
   expected_output_schema: Record<string, unknown>;
+  spec_mode?: "registered_domain" | "custom_spec";
+  custom_profile?: CustomSpecProfile | null;
 }
 
 export interface EvaluationCriterion {
@@ -244,6 +421,12 @@ export interface ExecutionMetrics {
   }[];
   undefined_metrics: string[];
   version_number?: number;
+  spec_mode?: "registered_domain" | "custom_spec" | string;
+  dataset_source_type?: "user_uploaded" | "synthetic_generated" | string;
+  dataset_fingerprint?: DatasetFingerprint;
+  split_metrics?: SplitMetrics;
+  benchmark_disclosure?: string;
+  external_integration_disclosure?: string;
 }
 
 export interface ExecutionRun {
@@ -452,6 +635,15 @@ export interface OptimizeResponse {
   llm_provenance?: LLMProvenance | null;
   workflow_steps_executed: string[];
   no_change_justified: boolean;
+  optimization_scope?: "blind_tune_only" | "single_split_in_sample" | string | null;
+  split_deltas?: {
+    tune?: MetricDelta[] | null;
+    validation?: MetricDelta[] | null;
+  } | null;
+  overfitting_warning?: boolean;
+  overfitting_detail?: string | null;
+  dataset_compatible?: boolean | null;
+  dataset_compatibility_detail?: string | null;
 }
 
 export interface ApproveVersionResponse {

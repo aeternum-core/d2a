@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
+from app.custom_agent.schemas import CustomSpecError
 from app.db.repository import D2ARepository
 from app.db.session import get_db
 from app.domains.bootstrap import get_app_registry
@@ -50,7 +51,7 @@ def run_benchmark(
             run_type=run_type,
             registry=registry,
         )
-    except (DomainNotFoundError, ExecutionPlanError) as exc:
+    except (DomainNotFoundError, ExecutionPlanError, CustomSpecError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),

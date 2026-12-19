@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.custom_agent.schemas import CustomSpecProfile
+
 
 # ============================================================================
 # Master Agent — Domain Understanding & AgentSpec
@@ -90,6 +92,8 @@ class AgentSpec(BaseModel):
     safety_requirements: list[str] = Field(default_factory=list)
     input_schema: dict[str, Any] = Field(default_factory=dict)
     expected_output_schema: dict[str, Any] = Field(default_factory=dict)
+    spec_mode: Literal["registered_domain", "custom_spec"] = "registered_domain"
+    custom_profile: CustomSpecProfile | None = None
 
 
 class EvaluationCriterionSpec(BaseModel):
@@ -192,6 +196,11 @@ class BuildAgentRequest(BaseModel):
     domain_id: str | None = Field(default=None, max_length=120)
     thresholds: dict[str, Any] | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
+    spec_mode: Literal["registered_domain", "custom_spec"] = "registered_domain"
+    agent_domain: str | None = Field(default=None, max_length=120)
+    custom_profile: CustomSpecProfile | None = None
+    dataset_bundle: dict[str, Any] | None = None
+    parameter_overrides: dict[str, Any] | None = None
 
 
 class DomainsListResponse(BaseModel):
@@ -311,8 +320,8 @@ class ExecutionRunResponse(BaseModel):
     error_message: str | None = None
     created_at: datetime
     synthetic_dataset_disclosure: str = (
-        "Benchmark uses a 12-case synthetic engineering dataset for prototype validation. "
-        "Results are not field-validated engineering conclusions."
+        "Benchmark uses synthetic or user-supplied prototype dataset cases for verification. "
+        "Synthetic results are not field-validated real-world conclusions."
     )
 
 
@@ -382,6 +391,12 @@ class OptimizeResponse(BaseModel):
     llm_provenance: dict[str, Any] | None = None
     workflow_steps_executed: list[str]
     no_change_justified: bool = False
+    optimization_scope: str | None = None
+    split_deltas: dict[str, Any] | None = None
+    overfitting_warning: bool = False
+    overfitting_detail: str | None = None
+    dataset_compatible: bool | None = None
+    dataset_compatibility_detail: str | None = None
 
 
 class ApproveVersionResponse(BaseModel):

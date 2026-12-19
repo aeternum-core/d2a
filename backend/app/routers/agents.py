@@ -1,0 +1,252 @@
+"""Agent creation, inspection, versioning, and approval REST endpoints."""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+
+from app.db.repository import D2ARepository
+from app.db.session import get_db
+from app.master_agent.graph import build_creation_graph
+from app.models.schemas import (
+    AgentDetail,
+    AgentSpec,
+    AgentSummary,
+    AgentVersionDetail,
+    ApproveVersionResponse,
+    BuildAgentRequest,
+    BuildAgentResponse,
+    CriterionResponse,
+    DomainUnderstanding,
+)
+from app.services.llm_service import LLMConfigurationError, LLMInvocationError, LLMService
+from app.services.trace_service import serialize_version_detail
+from app.utils.logging import get_logger, log_event
+
+router = APIRouter(prefix="/agents", tags=["Agents"])
+logger = get_logger(__name__)
+
+
+@router.post("/build", response_model=BuildAgentResponse, status_code=status.HTTP_201_CREATED)
+def build_agent(
+    payload: BuildAgentRequest,
+    db: Session = Depends(get_db),
+) -> BuildAgentResponse:
+    """Run the Master Agent LangGraph Creation Workflow and persist AgentSpec V1."""
+    llm_service = LLMService()
+    graph = build_creation_graph(llm_service=llm_service)
+
+    try:
+        state = graph.invoke(
+            {
+                "problem_description": payload.problem_description,
+                "requested_agent_name": payload.agent_name,
+                "workflow_steps_executed": [],
+            }
+        )
+    except LLMConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except LLMInvocationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    domain_understanding = DomainUnderstanding.model_validate(state["domain_understanding"])
+    agent_spec = AgentSpec.model_validate(state["agent_spec"])
+    criteria_list = state["evaluation_criteria"]
+    execution_mode = state.get("execution_mode", "deterministic_dev")
+    llm_notice = state.get("llm_mode_notice", "")
+    token_usage = state.get("token_usage") or {}
+
+    repo = D2ARepository(db)
+    agent, version, criterion_models = repo.create_agent_with_v1(
+        name=agent_spec.agent_name,
+        domain=agent_spec.domain,
+        problem_description=payload.problem_description,
+        agent_spec=agent_spec.model_dump(),
+        domain_understanding=domain_understanding.model_dump(),
+        criteria=criteria_list,
+        change_summary="Initial AgentSpec v1 compiled by D2A Master Agent.",
+        execution_mode=execution_mode,
+    )
+
+    log_event(
+        logger,
+        20,
+        "agent_built",
+        agent_id=str(agent.id),
+        version_id=str(version.id),
+        mode=execution_mode,
+    )
+
+    criteria_resp = [
+        CriterionResponse(
+            id=c.id,
+            agent_version_id=c.agent_version_id,
+            name=c.name,
+            criterion_type=c.criterion_type,
+            description=c.description,
+            required=c.required,
+            weight=float(c.weight),
+            config=c.config or {},
+            created_at=c.created_at,
+        )
+        for c in criterion_models
+    ]
+
+    agent_summary = AgentSummary(
+        id=agent.id,
+        name=agent.name,
+        domain=agent.domain,
+        problem_description=agent.problem_description,
+        status=agent.status,
+        active_version_id=agent.active_version_id,
+        approved_version_id=agent.approved_version_id,
+        created_at=agent.created_at,
+        updated_at=agent.updated_at,
+        version_count=1,
+        latest_version_number=1,
+    )
+
+    version_detail = AgentVersionDetail(
+        id=version.id,
+        agent_id=version.agent_id,
+        version_number=version.version_number,
+        parent_version_id=version.parent_version_id,
+        change_summary=version.change_summary,
+        status=version.status,
+        execution_mode=version.execution_mode,
+        created_at=version.created_at,
+        approved_at=version.approved_at,
+        agent_spec=version.agent_spec,
+        domain_understanding=version.domain_understanding,
+        evaluation_criteria=criteria_resp,
+        latest_run=None,
+    )
+
+    return BuildAgentResponse(
+        agent=agent_summary,
+        version=version_detail,
+        domain_understanding=domain_understanding,
+        agent_spec=agent_spec,
+        evaluation_criteria=criteria_resp,
+        execution_mode=execution_mode,
+        llm_mode_notice=llm_notice,
+        workflow_steps_executed=state.get("workflow_steps_executed", []),
+        estimated_build_cost_inr=float(token_usage.get("estimated_cost_inr", 0.0)),
+        token_usage=token_usage,
+    )
+
+
+@router.get("", response_model=list[AgentSummary])
+def list_agents(db: Session = Depends(get_db)) -> list[AgentSummary]:
+    repo = D2ARepository(db)
+    agents = repo.list_agents()
+    return [
+        AgentSummary(
+            id=a.id,
+            name=a.name,
+            domain=a.domain,
+            problem_description=a.problem_description,
+            status=a.status,
+            active_version_id=a.active_version_id,
+            approved_version_id=a.approved_version_id,
+            created_at=a.created_at,
+            updated_at=a.updated_at,
+            version_count=len(a.versions),
+            latest_version_number=max((v.version_number for v in a.versions), default=None),
+        )
+        for a in agents
+    ]
+
+
+@router.get("/{agent_id}", response_model=AgentDetail)
+def get_agent(agent_id: UUID, db: Session = Depends(get_db)) -> AgentDetail:
+    repo = D2ARepository(db)
+    agent = repo.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Agent {agent_id} not found.")
+
+    versions = [AgentVersionDetail(**serialize_version_detail(v)) for v in agent.versions]
+    return AgentDetail(
+        id=agent.id,
+        name=agent.name,
+        domain=agent.domain,
+        problem_description=agent.problem_description,
+        status=agent.status,
+        active_version_id=agent.active_version_id,
+        approved_version_id=agent.approved_version_id,
+        created_at=agent.created_at,
+        updated_at=agent.updated_at,
+        version_count=len(versions),
+        latest_version_number=max((v.version_number for v in versions), default=None),
+        versions=versions,
+    )
+
+
+@router.get("/{agent_id}/versions", response_model=list[AgentVersionDetail])
+def list_agent_versions(agent_id: UUID, db: Session = Depends(get_db)) -> list[AgentVersionDetail]:
+    repo = D2ARepository(db)
+    agent = repo.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Agent {agent_id} not found.")
+    return [AgentVersionDetail(**serialize_version_detail(v)) for v in repo.list_versions(agent_id)]
+
+
+@router.get("/{agent_id}/versions/{version_id}", response_model=AgentVersionDetail)
+def get_agent_version(
+    agent_id: UUID, version_id: UUID, db: Session = Depends(get_db)
+) -> AgentVersionDetail:
+    repo = D2ARepository(db)
+    version = repo.get_version(agent_id, version_id)
+    if not version:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Version {version_id} not found for agent {agent_id}.",
+        )
+    return AgentVersionDetail(**serialize_version_detail(version))
+
+
+@router.post("/{agent_id}/versions/{version_id}/approve", response_model=ApproveVersionResponse)
+def approve_agent_version(
+    agent_id: UUID, version_id: UUID, db: Session = Depends(get_db)
+) -> ApproveVersionResponse:
+    """Transactionally approve a version and mark prior approved versions superseded."""
+    repo = D2ARepository(db)
+    try:
+        agent, approved, superseded_ids = repo.approve_version(agent_id, version_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    log_event(
+        logger,
+        20,
+        "version_approved",
+        agent_id=str(agent.id),
+        version_id=str(approved.id),
+        version_number=approved.version_number,
+        superseded_count=len(superseded_ids),
+    )
+
+    return ApproveVersionResponse(
+        agent_id=agent.id,
+        approved_version_id=approved.id,
+        approved_version_number=approved.version_number,
+        superseded_version_ids=superseded_ids,
+        status=approved.status,
+        approved_at=approved.approved_at,
+        message=(
+            f"Version v{approved.version_number} approved and set as active version."
+            + (
+                f" {len(superseded_ids)} prior approved version(s) marked superseded."
+                if superseded_ids
+                else ""
+            )
+        ),
+    )

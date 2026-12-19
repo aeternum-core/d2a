@@ -1,0 +1,674 @@
+import { useEffect, useState } from "react";
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  GitCompareArrows,
+  Loader2,
+  ShieldCheck,
+  Sparkles,
+  TrendingDown,
+  TrendingUp,
+  Minus,
+} from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { api, formatLatency, formatPercent } from "../lib/api";
+import { useApp } from "../context/AppContext";
+import type { FeedbackEvent, OptimizeResponse } from "../types/api";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { StatusBadge } from "../components/StatusBadge";
+
+const EXAMPLE_FEEDBACK =
+  "Reduce false positives. Prioritize precision over recall and require drainage connectivity before flagging a bottleneck. Do not classify an area as a bottleneck based on rainfall alone.";
+
+const OPT_STEPS = [
+  { id: "load_v1_traces", label: "Load V1 Traces" },
+  { id: "diagnose_failures", label: "Diagnose Failures" },
+  { id: "propose_agent_v2", label: "Generate AgentSpec V2" },
+  { id: "run_v2_tests", label: "Run 12-Case Benchmark & Compare" },
+];
+
+export function EvolutionPage() {
+  const navigate = useNavigate();
+  const { selectedAgent, refreshSelectedAgent, refreshAgents, pushToast } = useApp();
+
+  const [feedback, setFeedback] = useState("");
+  const [sourceVersionId, setSourceVersionId] = useState<string>("");
+  const [optimizing, setOptimizing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<OptimizeResponse | null>(null);
+  const [history, setHistory] = useState<FeedbackEvent[]>([]);
+
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [approving, setApproving] = useState(false);
+
+  useEffect(() => {
+    if (!selectedAgent?.versions?.length) {
+      setSourceVersionId("");
+      setHistory([]);
+      return;
+    }
+    const testedVersions = selectedAgent.versions.filter((v) => v.latest_run);
+    const defaultSource =
+      testedVersions[0]?.id ??
+      selectedAgent.active_version_id ??
+      selectedAgent.versions[0].id;
+    setSourceVersionId((prev) =>
+      prev && selectedAgent.versions.some((v) => v.id === prev) ? prev : defaultSource
+    );
+
+    api
+      .listFeedbackEvents(selectedAgent.id)
+      .then(setHistory)
+      .catch(() => setHistory([]));
+  }, [selectedAgent]);
+
+  const handleLoadExample = () => {
+    setFeedback(EXAMPLE_FEEDBACK);
+    setError(null);
+  };
+
+  const handleOptimize = async () => {
+    if (!selectedAgent) return;
+    if (feedback.trim().length < 5) {
+      setError("Please enter natural-language feedback describing how to improve the agent.");
+      return;
+    }
+    setOptimizing(true);
+    setError(null);
+    try {
+      const opt = await api.optimizeAgent(
+        selectedAgent.id,
+        feedback.trim(),
+        sourceVersionId || undefined
+      );
+      setResult(opt);
+      await refreshSelectedAgent(selectedAgent.id);
+      await refreshAgents();
+      const updatedHistory = await api.listFeedbackEvents(selectedAgent.id);
+      setHistory(updatedHistory);
+      pushToast({
+        type: "success",
+        title: `Generated & tested v${opt.generated_version_number}`,
+        description: opt.no_change_justified
+          ? "No parameter changes were strictly justified by the diagnosis."
+          : `${opt.config_diff.length} configuration field(s) updated and benchmarked.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Optimization workflow failed.";
+      setError(msg);
+      pushToast({ type: "error", title: "Optimization failed", description: msg });
+    } finally {
+      setOptimizing(false);
+    }
+  };
+
+  const handleApprove = async () => {
+    if (!selectedAgent || !result) return;
+    setApproving(true);
+    try {
+      const approval = await api.approveVersion(
+        selectedAgent.id,
+        result.generated_version_id
+      );
+      await refreshSelectedAgent(selectedAgent.id);
+      await refreshAgents();
+      setConfirmOpen(false);
+      pushToast({
+        type: "success",
+        title: `Approved v${approval.approved_version_number}`,
+        description: approval.message,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Version approval failed.";
+      setError(msg);
+      pushToast({ type: "error", title: "Approval failed", description: msg });
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  if (!selectedAgent) {
+    return (
+      <div className="glass-card rounded-2xl p-12 text-center">
+        <GitCompareArrows className="w-10 h-10 text-cyan-400 mx-auto" />
+        <h2 className="text-xl font-bold text-white mt-4">No Agent Selected</h2>
+        <p className="text-sm text-slate-400 mt-2 max-w-md mx-auto">
+          Build an agent and run its baseline benchmark in Agent Lab before optimizing it.
+        </p>
+        <button
+          onClick={() => navigate("/builder")}
+          className="mt-6 inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm transition-colors"
+        >
+          Go to Agent Builder
+          <ArrowRight className="w-4 h-4" />
+        </button>
+      </div>
+    );
+  }
+
+  const sourceVersion = selectedAgent.versions.find((v) => v.id === sourceVersionId);
+  const generatedVersion = result
+    ? selectedAgent.versions.find((v) => v.id === result.generated_version_id)
+    : null;
+  const isGeneratedApproved =
+    generatedVersion?.status === "approved" ||
+    (result && selectedAgent.approved_version_id === result.generated_version_id);
+
+  const comparisonChartData = result
+    ? [
+        {
+          metric: "Precision",
+          [`v${result.source_version_number}`]:
+            result.v1_metrics.precision !== null
+              ? +(result.v1_metrics.precision * 100).toFixed(1)
+              : 0,
+          [`v${result.generated_version_number}`]:
+            result.v2_metrics.precision !== null
+              ? +(result.v2_metrics.precision * 100).toFixed(1)
+              : 0,
+        },
+        {
+          metric: "Recall",
+          [`v${result.source_version_number}`]:
+            result.v1_metrics.recall !== null ? +(result.v1_metrics.recall * 100).toFixed(1) : 0,
+          [`v${result.generated_version_number}`]:
+            result.v2_metrics.recall !== null ? +(result.v2_metrics.recall * 100).toFixed(1) : 0,
+        },
+        {
+          metric: "F1 Score",
+          [`v${result.source_version_number}`]:
+            result.v1_metrics.f1_score !== null
+              ? +(result.v1_metrics.f1_score * 100).toFixed(1)
+              : 0,
+          [`v${result.generated_version_number}`]:
+            result.v2_metrics.f1_score !== null
+              ? +(result.v2_metrics.f1_score * 100).toFixed(1)
+              : 0,
+        },
+        {
+          metric: "Eval Score",
+          [`v${result.source_version_number}`]:
+            result.v1_metrics.evaluation_score !== null
+              ? +result.v1_metrics.evaluation_score.toFixed(1)
+              : 0,
+          [`v${result.generated_version_number}`]:
+            result.v2_metrics.evaluation_score !== null
+              ? +result.v2_metrics.evaluation_score.toFixed(1)
+              : 0,
+        },
+      ]
+    : [];
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <div className="inline-flex items-center gap-2 text-xs font-medium uppercase tracking-widest text-cyan-400">
+            <GitCompareArrows className="w-3.5 h-3.5" />
+            Step 3 of 3 · Feedback, Diagnosis & Optimization
+          </div>
+          <h1 className="text-2xl sm:text-3xl font-bold text-white mt-1 tracking-tight">
+            Agent Evolution
+          </h1>
+          <p className="text-sm text-slate-400 mt-1">
+            {selectedAgent.name} · Turn real execution failures and domain feedback into a
+            measured, versioned improvement.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <label htmlFor="source-version-select" className="text-xs text-slate-400">
+            Optimize from:
+          </label>
+          <select
+            id="source-version-select"
+            value={sourceVersionId}
+            onChange={(e) => setSourceVersionId(e.target.value)}
+            className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-cyan-500"
+          >
+            {selectedAgent.versions.map((v) => (
+              <option key={v.id} value={v.id}>
+                v{v.version_number} ({v.latest_run ? "benchmarked" : "no run yet"})
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Source Version Baseline Summary */}
+      {sourceVersion && (
+        <section className="glass-card rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <span className="text-sm font-semibold text-white">
+                Source Baseline: v{sourceVersion.version_number}
+              </span>
+              <StatusBadge status={sourceVersion.status} />
+            </div>
+            {sourceVersion.latest_run ? (
+              <div className="flex flex-wrap items-center gap-4 mt-2 text-xs font-mono text-slate-300">
+                <span>
+                  Precision:{" "}
+                  <strong className="text-cyan-300">
+                    {formatPercent(sourceVersion.latest_run.metrics.precision)}
+                  </strong>
+                </span>
+                <span>
+                  Recall:{" "}
+                  <strong className="text-blue-300">
+                    {formatPercent(sourceVersion.latest_run.metrics.recall)}
+                  </strong>
+                </span>
+                <span>
+                  F1:{" "}
+                  <strong className="text-emerald-300">
+                    {formatPercent(sourceVersion.latest_run.metrics.f1_score)}
+                  </strong>
+                </span>
+                <span>
+                  FP:{" "}
+                  <strong className="text-rose-300">
+                    {sourceVersion.latest_run.metrics.false_positives}
+                  </strong>
+                </span>
+                <span>
+                  FN:{" "}
+                  <strong className="text-amber-300">
+                    {sourceVersion.latest_run.metrics.false_negatives}
+                  </strong>
+                </span>
+              </div>
+            ) : (
+              <p className="text-xs text-amber-300 mt-1.5">
+                This version has no benchmark run yet. Run the 12-case benchmark in Agent Lab
+                before optimizing.
+              </p>
+            )}
+          </div>
+          {!sourceVersion.latest_run && (
+            <button
+              onClick={() => navigate("/agent-lab")}
+              className="px-3.5 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs font-medium shrink-0"
+            >
+              Run Baseline in Agent Lab
+            </button>
+          )}
+        </section>
+      )}
+
+      {/* Feedback Input Card */}
+      <section className="glass-card rounded-2xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <label htmlFor="optimization-feedback" className="text-sm font-semibold text-white">
+            Natural-Language Feedback for Master Agent
+          </label>
+          <button
+            type="button"
+            onClick={handleLoadExample}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30 transition-colors self-start sm:self-auto"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Load Precision Feedback Example
+          </button>
+        </div>
+
+        <textarea
+          id="optimization-feedback"
+          rows={3}
+          value={feedback}
+          onChange={(e) => setFeedback(e.target.value)}
+          placeholder="Example: Reduce false positives. Prioritize precision over recall and require drainage connectivity before flagging a bottleneck. Do not classify an area as a bottleneck based on rainfall alone."
+          className="w-full rounded-xl bg-slate-950/75 border border-slate-700/80 p-4 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+        />
+
+        {error && (
+          <div
+            role="alert"
+            className="rounded-lg bg-rose-500/10 border border-rose-500/35 px-4 py-3 text-sm text-rose-200 flex items-start gap-2.5"
+          >
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {OPT_STEPS.map((st, idx) => {
+              const done = result?.workflow_steps_executed?.includes(st.id);
+              return (
+                <div key={st.id} className="flex items-center gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
+                      done
+                        ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                        : optimizing
+                        ? "bg-cyan-500/10 border-cyan-500/30 text-cyan-300"
+                        : "bg-slate-900 border-slate-800 text-slate-500"
+                    }`}
+                  >
+                    {done && <CheckCircle2 className="w-3 h-3" />}
+                    {st.label}
+                  </span>
+                  {idx < OPT_STEPS.length - 1 && <span className="text-slate-600">→</span>}
+                </div>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleOptimize()}
+            disabled={optimizing || !sourceVersion?.latest_run}
+            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 text-white font-semibold text-sm shadow-lg shadow-cyan-950/50 transition-all shrink-0"
+          >
+            {optimizing ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Diagnosing & Testing V2...
+              </>
+            ) : (
+              <>
+                <GitCompareArrows className="w-4 h-4" />
+                Generate & Test V{(sourceVersion?.version_number ?? 1) + 1}
+              </>
+            )}
+          </button>
+        </div>
+      </section>
+
+      {/* Optimization Results */}
+      {result && (
+        <div className="space-y-6">
+          {/* Approval Action Bar */}
+          <div className="glass-card rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 border-l-4 border-l-emerald-400">
+            <div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="text-lg font-bold text-white">
+                  v{result.source_version_number} → v{result.generated_version_number} Comparison
+                </h2>
+                <StatusBadge
+                  status={isGeneratedApproved ? "approved" : generatedVersion?.status ?? "tested"}
+                />
+                {result.no_change_justified && (
+                  <span className="px-2 py-0.5 rounded text-xs bg-amber-500/10 text-amber-300 border border-amber-500/30">
+                    No change justified
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400 mt-1 leading-relaxed max-w-3xl">
+                {result.change_summary}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={Boolean(isGeneratedApproved)}
+              onClick={() => setConfirmOpen(true)}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:bg-emerald-500/20 disabled:text-emerald-300 disabled:border disabled:border-emerald-500/40 text-slate-950 font-semibold text-sm transition-colors shrink-0"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              {isGeneratedApproved
+                ? `v${result.generated_version_number} Approved as Active`
+                : `Approve V${result.generated_version_number} as Active Version`}
+            </button>
+          </div>
+
+          {/* Performance Comparison */}
+          <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="glass-card rounded-2xl p-5">
+              <h3 className="text-sm font-semibold text-slate-200 mb-3">
+                Genuine Metric Comparison (Same 12 Cases)
+              </h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="text-[10px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 text-left">Metric</th>
+                      <th className="py-2 text-right">v{result.source_version_number}</th>
+                      <th className="py-2 text-right">v{result.generated_version_number}</th>
+                      <th className="py-2 text-right">Delta</th>
+                      <th className="py-2 text-left pl-3">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 font-mono">
+                    {result.metric_deltas.map((d) => {
+                      const fmt = (val: number | null) => {
+                        if (val === null || val === undefined) return "N/A";
+                        if (d.metric === "average_latency_ms") return formatLatency(val);
+                        if (d.metric === "unsupported_claims_count") return String(val);
+                        if (d.metric === "evaluation_score" || d.metric === "evidence_completeness_rate")
+                          return `${val.toFixed(1)}%`;
+                        return `${(val * 100).toFixed(1)}%`;
+                      };
+                      const deltaText =
+                        d.percentage_point_change !== null
+                          ? `${d.percentage_point_change > 0 ? "+" : ""}${d.percentage_point_change.toFixed(1)} pp`
+                          : d.absolute_change !== null
+                          ? `${d.absolute_change > 0 ? "+" : ""}${d.absolute_change.toFixed(2)}`
+                          : "—";
+                      return (
+                        <tr key={d.metric}>
+                          <td className="py-2.5 text-slate-200 font-sans font-medium">
+                            {d.label}
+                          </td>
+                          <td className="py-2.5 text-right text-slate-400">{fmt(d.v1_value)}</td>
+                          <td className="py-2.5 text-right text-white font-semibold">
+                            {fmt(d.v2_value)}
+                          </td>
+                          <td className="py-2.5 text-right">{deltaText}</td>
+                          <td className="py-2.5 pl-3">
+                            {d.improved === true ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-300">
+                                <TrendingUp className="w-3.5 h-3.5" />
+                                {d.note}
+                              </span>
+                            ) : d.improved === false ? (
+                              <span className="inline-flex items-center gap-1 text-rose-300">
+                                <TrendingDown className="w-3.5 h-3.5" />
+                                {d.note}
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-slate-400">
+                                <Minus className="w-3 h-3" />
+                                {d.note}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="glass-card rounded-2xl p-5">
+              <h3 className="text-sm font-semibold text-slate-200 mb-3">
+                v{result.source_version_number} vs v{result.generated_version_number} Chart (%)
+              </h3>
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={comparisonChartData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                    <XAxis dataKey="metric" tick={{ fill: "#cbd5e1", fontSize: 11 }} />
+                    <YAxis domain={[0, 100]} tick={{ fill: "#94a3b8", fontSize: 11 }} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: "#0f172a",
+                        borderColor: "#334155",
+                        borderRadius: 8,
+                        fontSize: 12,
+                      }}
+                    />
+                    <Legend wrapperStyle={{ fontSize: 11 }} />
+                    <Bar
+                      dataKey={`v${result.source_version_number}`}
+                      fill="#64748b"
+                      radius={[4, 4, 0, 0]}
+                    />
+                    <Bar
+                      dataKey={`v${result.generated_version_number}`}
+                      fill="#22d3ee"
+                      radius={[4, 4, 0, 0]}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </section>
+
+          {/* Diagnosis & Diff */}
+          <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* Failure Diagnosis */}
+            <div className="glass-card rounded-2xl p-6 space-y-4">
+              <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
+                Failure Diagnosis
+              </h3>
+              <p className="text-sm text-slate-200 leading-relaxed">
+                {result.failure_diagnosis.summary}
+              </p>
+
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="rounded-lg bg-rose-500/10 border border-rose-500/25 p-3">
+                  <div className="text-rose-300 font-semibold">
+                    False Positives ({result.failure_diagnosis.false_positive_cases.length})
+                  </div>
+                  <div className="font-mono text-rose-200 mt-1">
+                    {result.failure_diagnosis.false_positive_cases.join(", ") || "None"}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 p-3">
+                  <div className="text-amber-300 font-semibold">
+                    False Negatives ({result.failure_diagnosis.false_negative_cases.length})
+                  </div>
+                  <div className="font-mono text-amber-200 mt-1">
+                    {result.failure_diagnosis.false_negative_cases.join(", ") || "None"}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-cyan-400 mb-2">
+                  Root-Cause Analysis
+                </h4>
+                <ul className="space-y-1.5 text-xs text-slate-300 list-disc list-inside">
+                  {result.failure_diagnosis.root_causes.map((rc, i) => (
+                    <li key={i}>{rc}</li>
+                  ))}
+                </ul>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-amber-400 mb-2">
+                  Documented Trade-offs
+                </h4>
+                <ul className="space-y-1.5 text-xs text-slate-300 list-disc list-inside">
+                  {result.failure_diagnosis.trade_offs.map((t, i) => (
+                    <li key={i}>{t}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+
+            {/* Side-by-Side Config Diff */}
+            <div className="glass-card rounded-2xl p-6 space-y-4">
+              <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
+                Configuration Diff ({result.config_diff.length} changes)
+              </h3>
+              {result.config_diff.length === 0 ? (
+                <p className="text-sm text-slate-400">
+                  No configuration differences between v{result.source_version_number} and v
+                  {result.generated_version_number}.
+                </p>
+              ) : (
+                <div className="space-y-3 max-h-[440px] overflow-y-auto pr-1">
+                  {result.config_diff.map((entry, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-xl bg-slate-900/80 border border-slate-800 p-3.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className="font-mono text-cyan-300 font-semibold">
+                          {entry.field_path}
+                        </span>
+                        <span className="px-2 py-0.5 rounded text-[10px] uppercase bg-slate-800 text-slate-300 border border-slate-700">
+                          {entry.category}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                        <div className="rounded bg-rose-500/10 border border-rose-500/20 p-2 text-rose-200 break-words">
+                          <div className="text-[10px] text-rose-400 mb-0.5">
+                            v{result.source_version_number}
+                          </div>
+                          {typeof entry.v1_value === "object"
+                            ? JSON.stringify(entry.v1_value)
+                            : String(entry.v1_value)}
+                        </div>
+                        <div className="rounded bg-emerald-500/10 border border-emerald-500/20 p-2 text-emerald-200 break-words">
+                          <div className="text-[10px] text-emerald-400 mb-0.5">
+                            v{result.generated_version_number}
+                          </div>
+                          {typeof entry.v2_value === "object"
+                            ? JSON.stringify(entry.v2_value)
+                            : String(entry.v2_value)}
+                        </div>
+                      </div>
+                      <p className="text-slate-400 mt-2 leading-relaxed">{entry.rationale}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* Feedback History */}
+      {history.length > 0 && (
+        <section className="glass-card rounded-2xl p-6">
+          <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-400 mb-3">
+            Persisted Feedback History ({history.length})
+          </h3>
+          <div className="space-y-2.5">
+            {history.map((ev) => (
+              <div
+                key={ev.id}
+                className="rounded-xl bg-slate-900/65 border border-slate-800 p-3.5 text-xs"
+              >
+                <div className="text-slate-200 font-medium">“{ev.feedback_text}”</div>
+                <div className="text-slate-400 mt-1">
+                  {ev.proposed_changes.change_summary || ev.diagnosis.summary}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <ConfirmDialog
+        open={confirmOpen}
+        title={`Approve Version v${result?.generated_version_number ?? ""}?`}
+        description={`This will transactionally set v${
+          result?.generated_version_number ?? ""
+        } as the active approved version for ${
+          selectedAgent.name
+        }. Historical versions and execution runs remain preserved.`}
+        confirmLabel={`Approve v${result?.generated_version_number ?? ""}`}
+        loading={approving}
+        onConfirm={() => void handleApprove()}
+        onCancel={() => setConfirmOpen(false)}
+      />
+    </div>
+  );
+}

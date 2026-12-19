@@ -4,11 +4,18 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.db.repository import D2ARepository
 from app.db.session import get_db
+from app.domains.bootstrap import get_app_registry
+from app.domains.contracts import (
+    DomainNotFoundError,
+    DomainRegistrationError,
+    ExecutionPlanError,
+    ToolValidationError,
+)
 from app.master_agent.graph import build_creation_graph
 from app.models.schemas import (
     AgentDetail,
@@ -33,6 +40,7 @@ logger = get_logger(__name__)
 @router.post("/build", response_model=BuildAgentResponse, status_code=status.HTTP_201_CREATED)
 def build_agent(
     payload: BuildAgentRequest,
+    request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
 ) -> BuildAgentResponse:
@@ -43,17 +51,25 @@ def build_agent(
     if cached is not None:
         return BuildAgentResponse.model_validate(cached)
 
+    registry = getattr(request.app.state, "domain_registry", None) or get_app_registry()
     llm_service = LLMService()
-    graph = build_creation_graph(llm_service=llm_service)
+    graph = build_creation_graph(llm_service=llm_service, registry=registry)
 
     try:
-        state = graph.invoke(
-            {
-                "problem_description": payload.problem_description,
-                "requested_agent_name": payload.agent_name,
-                "workflow_steps_executed": [],
-            }
-        )
+        invoke_input: dict = {
+            "problem_description": payload.problem_description,
+            "requested_agent_name": payload.agent_name,
+            "threshold_overrides": payload.thresholds,
+            "workflow_steps_executed": [],
+        }
+        if payload.domain_id is not None:
+            invoke_input["domain_id"] = payload.domain_id
+        state = graph.invoke(invoke_input)
+    except (DomainNotFoundError, DomainRegistrationError, ExecutionPlanError, ToolValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     except LLMConfigurationError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -73,8 +89,9 @@ def build_agent(
     provenance = state.get("llm_provenance") or {}
     token_usage = state.get("token_usage") or provenance
 
-    # Persist creation LLM provenance inside existing domain_understanding JSONB (zero schema migration)
+    # Persist creation LLM provenance and domain_id inside existing domain_understanding JSONB (zero schema migration)
     du_payload = domain_understanding.model_dump()
+    du_payload["domain_id"] = agent_spec.domain_id or state.get("domain_id")
     du_payload["llm_provenance"] = provenance
 
     repo = D2ARepository(db)

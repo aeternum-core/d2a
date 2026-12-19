@@ -7,7 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { api } from "../lib/api";
-import type { AgentDetail, AgentSummary, HealthStatus } from "../types/api";
+import type { AgentDetail, AgentSummary, DomainSummary, HealthStatus } from "../types/api";
 
 export interface ToastMessage {
   id: string;
@@ -21,6 +21,13 @@ interface AppContextValue {
   healthLoading: boolean;
   healthError: string | null;
   refreshHealth: () => Promise<void>;
+  domains: DomainSummary[];
+  domainsLoading: boolean;
+  domainsError: string | null;
+  refreshDomains: () => Promise<DomainSummary[]>;
+  selectedDomainId: string | null;
+  setSelectedDomainId: (id: string | null) => void;
+  selectedDomain: DomainSummary | null;
   agents: AgentSummary[];
   agentsLoading: boolean;
   agentsError: string | null;
@@ -36,6 +43,24 @@ interface AppContextValue {
 }
 
 const STORAGE_KEY = "d2a_selected_agent_id";
+const DOMAIN_STORAGE_KEY = "d2a_selected_domain_id";
+
+function sanitizeDomainList(raw: unknown): DomainSummary[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is DomainSummary => {
+    if (!item || typeof item !== "object") return false;
+    const d = item as Partial<DomainSummary>;
+    return (
+      typeof d.id === "string" &&
+      d.id.trim().length > 0 &&
+      typeof d.name === "string" &&
+      d.name.trim().length > 0 &&
+      typeof d.description === "string" &&
+      Array.isArray(d.capabilities) &&
+      Array.isArray(d.tools)
+    );
+  });
+}
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
 
@@ -43,6 +68,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [healthLoading, setHealthLoading] = useState(true);
   const [healthError, setHealthError] = useState<string | null>(null);
+
+  const [domains, setDomains] = useState<DomainSummary[]>([]);
+  const [domainsLoading, setDomainsLoading] = useState(true);
+  const [domainsError, setDomainsError] = useState<string | null>(null);
+  const [selectedDomainId, setSelectedDomainIdState] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(DOMAIN_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
 
   const [agents, setAgents] = useState<AgentSummary[]>([]);
   const [agentsLoading, setAgentsLoading] = useState(false);
@@ -83,6 +119,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const setSelectedDomainId = useCallback((id: string | null) => {
+    setSelectedDomainIdState(id);
+    try {
+      if (id) localStorage.setItem(DOMAIN_STORAGE_KEY, id);
+      else localStorage.removeItem(DOMAIN_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   const refreshHealth = useCallback(async () => {
     setHealthLoading(true);
     try {
@@ -94,6 +140,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setHealthError(err instanceof Error ? err.message : "Backend unreachable");
     } finally {
       setHealthLoading(false);
+    }
+  }, []);
+
+  const refreshDomains = useCallback(async (): Promise<DomainSummary[]> => {
+    setDomainsLoading(true);
+    try {
+      const res = await api.listDomains();
+      const valid = sanitizeDomainList(res?.domains);
+      setDomains(valid);
+      setDomainsError(null);
+      setSelectedDomainIdState((prev) => {
+        if (prev && valid.some((d) => d.id === prev)) return prev;
+        const first = valid[0]?.id ?? null;
+        try {
+          if (first) localStorage.setItem(DOMAIN_STORAGE_KEY, first);
+          else localStorage.removeItem(DOMAIN_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+        return first;
+      });
+      return valid;
+    } catch (err) {
+      setDomains([]);
+      setSelectedDomainIdState(null);
+      setDomainsError(err instanceof Error ? err.message : "Failed to load registered domains.");
+      return [];
+    } finally {
+      setDomainsLoading(false);
     }
   }, []);
 
@@ -146,8 +221,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refreshHealth();
+    void refreshDomains();
     void refreshAgents();
-  }, [refreshHealth, refreshAgents]);
+  }, [refreshHealth, refreshDomains, refreshAgents]);
 
   useEffect(() => {
     if (selectedAgentId) {
@@ -157,6 +233,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [selectedAgentId, refreshSelectedAgent]);
 
+  const selectedDomain =
+    selectedDomainId ? domains.find((d) => d.id === selectedDomainId) ?? null : null;
+
   return (
     <AppContext.Provider
       value={{
@@ -164,6 +243,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         healthLoading,
         healthError,
         refreshHealth,
+        domains,
+        domainsLoading,
+        domainsError,
+        refreshDomains,
+        selectedDomainId,
+        setSelectedDomainId,
+        selectedDomain,
         agents,
         agentsLoading,
         agentsError,

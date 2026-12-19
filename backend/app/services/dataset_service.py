@@ -1,4 +1,4 @@
-"""Loads and validates the labeled synthetic benchmark dataset."""
+"""Loads validated synthetic benchmark datasets via the DomainRegistry or direct path."""
 
 from __future__ import annotations
 
@@ -6,14 +6,29 @@ import json
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel
+
 from app.config import DATA_DIR
+from app.domains.bootstrap import get_app_registry
+from app.domains.registry import DomainRegistry
 from app.models.schemas import WaterloggingTestCase
 
 DEFAULT_DATASET_PATH = DATA_DIR / "waterlogging_test_cases.json"
 
 
+def load_domain_dataset(
+    domain_id: str,
+    *,
+    registry: DomainRegistry | None = None,
+) -> tuple[dict[str, Any], list[BaseModel]]:
+    """Load metadata and validated domain test cases for any registered domain."""
+    reg = registry or get_app_registry()
+    bundle = reg.get(domain_id)
+    return bundle.dataset_loader()
+
+
 def load_benchmark_dataset(path: Path | None = None) -> tuple[dict[str, Any], list[WaterloggingTestCase]]:
-    """Load metadata and validated Pydantic test cases from JSON."""
+    """Backward-compatible loader for the original Waterlogging synthetic benchmark."""
     target = path or DEFAULT_DATASET_PATH
     if not target.exists():
         raise FileNotFoundError(f"Benchmark dataset file not found at {target}")

@@ -11,7 +11,8 @@ from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.db.session import DatabaseConfigurationError, init_schema_from_sql
-from app.routers import agents, health, optimize, runs
+from app.domains.bootstrap import init_app_registry
+from app.routers import agents, domains, health, optimize, runs
 from app.utils.logging import configure_logging, get_logger
 
 settings = get_settings()
@@ -20,8 +21,17 @@ logger = get_logger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(fastapi_app: FastAPI):
     logger.info("Starting D2A AI Platform API (env=%s)", settings.app_env)
+    registry = init_app_registry()
+    fastapi_app.state.domain_registry = registry
+    domain_ids = [m.id for m in registry.list_metadata()]
+    logger.info(
+        "DomainRegistry initialized: %d domains (%s), %d tools",
+        len(domain_ids),
+        ", ".join(domain_ids),
+        len(registry.list_tools()),
+    )
     llm_mode, llm_notice = settings.resolve_llm_provider()
     logger.info("LLM mode=%s — %s", llm_mode, llm_notice)
     if settings.auto_init_db and settings.normalized_database_url:
@@ -91,6 +101,7 @@ async def unhandled_exception_handler(_request: Request, exc: Exception):
 
 
 app.include_router(health.router)
+app.include_router(domains.router)
 app.include_router(agents.router)
 app.include_router(runs.router)
 app.include_router(optimize.router)

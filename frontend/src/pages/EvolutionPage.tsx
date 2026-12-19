@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowRight,
@@ -28,9 +28,10 @@ import type { FeedbackEvent, OptimizeResponse } from "../types/api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { StatusBadge } from "../components/StatusBadge";
 import { ProvenancePill } from "../components/ProvenancePill";
+import { BenchmarkDisclosure } from "../components/BenchmarkDisclosure";
 
-const EXAMPLE_FEEDBACK =
-  "Reduce false positives. Prioritize precision over recall and require drainage connectivity before flagging a bottleneck. Do not classify an area as a bottleneck based on rainfall alone.";
+const GENERIC_EXAMPLE_FEEDBACK =
+  "Reduce false positives. Prioritize precision over recall and require stronger verified evidence before flagging a positive outcome.";
 
 const OPT_STEPS = [
   { id: "load_v1_traces", label: "Load V1 Traces" },
@@ -41,7 +42,7 @@ const OPT_STEPS = [
 
 export function EvolutionPage() {
   const navigate = useNavigate();
-  const { selectedAgent, refreshSelectedAgent, refreshAgents, pushToast } = useApp();
+  const { domains, selectedAgent, refreshSelectedAgent, refreshAgents, pushToast } = useApp();
 
   const [feedback, setFeedback] = useState("");
   const [sourceVersionId, setSourceVersionId] = useState<string>("");
@@ -52,6 +53,23 @@ export function EvolutionPage() {
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [approving, setApproving] = useState(false);
+
+  const selectedAgentId = selectedAgent?.id ?? null;
+  const activeAgentIdRef = useRef<string | null>(selectedAgentId);
+  activeAgentIdRef.current = selectedAgentId;
+
+  // Bind any displayed optimization result strictly to the currently selected agent
+  const activeResult =
+    result && selectedAgentId && result.agent_id === selectedAgentId ? result : null;
+
+  // Reset agent-scoped optimization, error, and confirmation state on agent switch
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+    setConfirmOpen(false);
+    setApproving(false);
+    setOptimizing(false);
+  }, [selectedAgentId]);
 
   useEffect(() => {
     if (!selectedAgent?.versions?.length) {
@@ -68,14 +86,32 @@ export function EvolutionPage() {
       prev && selectedAgent.versions.some((v) => v.id === prev) ? prev : defaultSource
     );
 
+    let cancelled = false;
     api
       .listFeedbackEvents(selectedAgent.id)
-      .then(setHistory)
-      .catch(() => setHistory([]));
+      .then((events) => {
+        if (!cancelled) setHistory(events);
+      })
+      .catch(() => {
+        if (!cancelled) setHistory([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedAgent]);
 
+  const sourceVersion = selectedAgent?.versions.find((v) => v.id === sourceVersionId);
+  const agentDomainMeta = selectedAgent
+    ? domains.find(
+        (d) =>
+          d.id === sourceVersion?.agent_spec?.domain_id ||
+          d.name.toLowerCase() === selectedAgent.domain.toLowerCase()
+      )
+    : undefined;
+  const exampleFeedback = agentDomainMeta?.example_feedback?.trim() || GENERIC_EXAMPLE_FEEDBACK;
+
   const handleLoadExample = () => {
-    setFeedback(EXAMPLE_FEEDBACK);
+    setFeedback(exampleFeedback);
     setError(null);
   };
 
@@ -85,19 +121,28 @@ export function EvolutionPage() {
       setError("Please enter natural-language feedback describing how to improve the agent.");
       return;
     }
+    const targetAgentId = selectedAgent.id;
     setOptimizing(true);
     setError(null);
+    setConfirmOpen(false);
     try {
       const opt = await api.optimizeAgent(
-        selectedAgent.id,
+        targetAgentId,
         feedback.trim(),
         sourceVersionId || undefined
       );
+      if (activeAgentIdRef.current !== targetAgentId) return;
+      if (opt.agent_id !== targetAgentId) {
+        setError("Optimization response did not match the selected agent.");
+        return;
+      }
       setResult(opt);
-      await refreshSelectedAgent(selectedAgent.id);
+      await refreshSelectedAgent(targetAgentId);
       await refreshAgents();
-      const updatedHistory = await api.listFeedbackEvents(selectedAgent.id);
-      setHistory(updatedHistory);
+      const updatedHistory = await api.listFeedbackEvents(targetAgentId);
+      if (activeAgentIdRef.current === targetAgentId) {
+        setHistory(updatedHistory);
+      }
       pushToast({
         type: "success",
         title: `Generated & tested v${opt.generated_version_number}`,
@@ -106,23 +151,31 @@ export function EvolutionPage() {
           : `${opt.config_diff.length} configuration field(s) updated and benchmarked.`,
       });
     } catch (err) {
+      if (activeAgentIdRef.current !== targetAgentId) return;
       const msg = err instanceof Error ? err.message : "Optimization workflow failed.";
       setError(msg);
       pushToast({ type: "error", title: "Optimization failed", description: msg });
     } finally {
-      setOptimizing(false);
+      if (activeAgentIdRef.current === targetAgentId) {
+        setOptimizing(false);
+      }
     }
   };
 
   const handleApprove = async () => {
-    if (!selectedAgent || !result) return;
+    if (!selectedAgent || !activeResult) return;
+    if (activeResult.agent_id !== selectedAgent.id) {
+      setConfirmOpen(false);
+      setError("Approval aborted because the displayed result does not belong to the selected agent.");
+      return;
+    }
+    const targetAgentId = selectedAgent.id;
+    const targetVersionId = activeResult.generated_version_id;
     setApproving(true);
     try {
-      const approval = await api.approveVersion(
-        selectedAgent.id,
-        result.generated_version_id
-      );
-      await refreshSelectedAgent(selectedAgent.id);
+      const approval = await api.approveVersion(targetAgentId, targetVersionId);
+      if (activeAgentIdRef.current !== targetAgentId) return;
+      await refreshSelectedAgent(targetAgentId);
       await refreshAgents();
       setConfirmOpen(false);
       pushToast({
@@ -131,11 +184,14 @@ export function EvolutionPage() {
         description: approval.message,
       });
     } catch (err) {
+      if (activeAgentIdRef.current !== targetAgentId) return;
       const msg = err instanceof Error ? err.message : "Version approval failed.";
       setError(msg);
       pushToast({ type: "error", title: "Approval failed", description: msg });
     } finally {
-      setApproving(false);
+      if (activeAgentIdRef.current === targetAgentId) {
+        setApproving(false);
+      }
     }
   };
 
@@ -158,54 +214,53 @@ export function EvolutionPage() {
     );
   }
 
-  const sourceVersion = selectedAgent.versions.find((v) => v.id === sourceVersionId);
-  const generatedVersion = result
-    ? selectedAgent.versions.find((v) => v.id === result.generated_version_id)
+  const generatedVersion = activeResult
+    ? selectedAgent.versions.find((v) => v.id === activeResult.generated_version_id)
     : null;
   const isGeneratedApproved =
     generatedVersion?.status === "approved" ||
-    (result && selectedAgent.approved_version_id === result.generated_version_id);
+    Boolean(activeResult && selectedAgent.approved_version_id === activeResult.generated_version_id);
 
-  const comparisonChartData = result
+  const comparisonChartData = activeResult
     ? [
         {
           metric: "Precision",
-          [`v${result.source_version_number}`]:
-            result.v1_metrics.precision !== null
-              ? +(result.v1_metrics.precision * 100).toFixed(1)
+          [`v${activeResult.source_version_number}`]:
+            activeResult.v1_metrics.precision !== null
+              ? +(activeResult.v1_metrics.precision * 100).toFixed(1)
               : 0,
-          [`v${result.generated_version_number}`]:
-            result.v2_metrics.precision !== null
-              ? +(result.v2_metrics.precision * 100).toFixed(1)
+          [`v${activeResult.generated_version_number}`]:
+            activeResult.v2_metrics.precision !== null
+              ? +(activeResult.v2_metrics.precision * 100).toFixed(1)
               : 0,
         },
         {
           metric: "Recall",
-          [`v${result.source_version_number}`]:
-            result.v1_metrics.recall !== null ? +(result.v1_metrics.recall * 100).toFixed(1) : 0,
-          [`v${result.generated_version_number}`]:
-            result.v2_metrics.recall !== null ? +(result.v2_metrics.recall * 100).toFixed(1) : 0,
+          [`v${activeResult.source_version_number}`]:
+            activeResult.v1_metrics.recall !== null ? +(activeResult.v1_metrics.recall * 100).toFixed(1) : 0,
+          [`v${activeResult.generated_version_number}`]:
+            activeResult.v2_metrics.recall !== null ? +(activeResult.v2_metrics.recall * 100).toFixed(1) : 0,
         },
         {
           metric: "F1 Score",
-          [`v${result.source_version_number}`]:
-            result.v1_metrics.f1_score !== null
-              ? +(result.v1_metrics.f1_score * 100).toFixed(1)
+          [`v${activeResult.source_version_number}`]:
+            activeResult.v1_metrics.f1_score !== null
+              ? +(activeResult.v1_metrics.f1_score * 100).toFixed(1)
               : 0,
-          [`v${result.generated_version_number}`]:
-            result.v2_metrics.f1_score !== null
-              ? +(result.v2_metrics.f1_score * 100).toFixed(1)
+          [`v${activeResult.generated_version_number}`]:
+            activeResult.v2_metrics.f1_score !== null
+              ? +(activeResult.v2_metrics.f1_score * 100).toFixed(1)
               : 0,
         },
         {
           metric: "Eval Score",
-          [`v${result.source_version_number}`]:
-            result.v1_metrics.evaluation_score !== null
-              ? +result.v1_metrics.evaluation_score.toFixed(1)
+          [`v${activeResult.source_version_number}`]:
+            activeResult.v1_metrics.evaluation_score !== null
+              ? +activeResult.v1_metrics.evaluation_score.toFixed(1)
               : 0,
-          [`v${result.generated_version_number}`]:
-            result.v2_metrics.evaluation_score !== null
-              ? +result.v2_metrics.evaluation_score.toFixed(1)
+          [`v${activeResult.generated_version_number}`]:
+            activeResult.v2_metrics.evaluation_score !== null
+              ? +activeResult.v2_metrics.evaluation_score.toFixed(1)
               : 0,
         },
       ]
@@ -247,6 +302,9 @@ export function EvolutionPage() {
           </select>
         </div>
       </div>
+
+      {/* Single benchmark disclosure shown whenever synthetic metrics are visible */}
+      {(sourceVersion?.latest_run || activeResult) && <BenchmarkDisclosure />}
 
       {/* Source Version Baseline Summary */}
       {sourceVersion && (
@@ -330,7 +388,7 @@ export function EvolutionPage() {
           rows={3}
           value={feedback}
           onChange={(e) => setFeedback(e.target.value)}
-          placeholder="Example: Reduce false positives. Prioritize precision over recall and require drainage connectivity before flagging a bottleneck. Do not classify an area as a bottleneck based on rainfall alone."
+          placeholder={`Example: ${exampleFeedback}`}
           className="w-full rounded-xl bg-slate-950/75 border border-slate-700/80 p-4 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
         />
 
@@ -347,7 +405,7 @@ export function EvolutionPage() {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {OPT_STEPS.map((st, idx) => {
-              const done = result?.workflow_steps_executed?.includes(st.id);
+              const done = activeResult?.workflow_steps_executed?.includes(st.id);
               return (
                 <div key={st.id} className="flex items-center gap-2">
                   <span
@@ -390,26 +448,26 @@ export function EvolutionPage() {
       </section>
 
       {/* Optimization Results */}
-      {result && (
+      {activeResult && (
         <div className="space-y-6">
           {/* Approval Action Bar */}
           <div className="glass-card rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 border-l-4 border-l-emerald-400">
             <div>
               <div className="flex flex-wrap items-center gap-2.5">
                 <h2 className="text-lg font-bold text-white">
-                  v{result.source_version_number} → v{result.generated_version_number} Comparison
+                  v{activeResult.source_version_number} → v{activeResult.generated_version_number} Comparison
                 </h2>
                 <StatusBadge
                   status={isGeneratedApproved ? "approved" : generatedVersion?.status ?? "tested"}
                 />
-                {result.no_change_justified && (
+                {activeResult.no_change_justified && (
                   <span className="px-2 py-0.5 rounded text-xs bg-amber-500/10 text-amber-300 border border-amber-500/30">
                     No change justified
                   </span>
                 )}
               </div>
               <p className="text-xs text-slate-400 mt-1 leading-relaxed max-w-3xl">
-                {result.change_summary}
+                {activeResult.change_summary}
               </p>
             </div>
             <button
@@ -420,13 +478,13 @@ export function EvolutionPage() {
             >
               <ShieldCheck className="w-4 h-4" />
               {isGeneratedApproved
-                ? `v${result.generated_version_number} Approved as Active`
-                : `Approve V${result.generated_version_number} as Active Version`}
+                ? `v${activeResult.generated_version_number} Approved as Active`
+                : `Approve V${activeResult.generated_version_number} as Active Version`}
             </button>
           </div>
 
-          {result.llm_provenance && (
-            <ProvenancePill label="Optimization Provider" provenance={result.llm_provenance} />
+          {activeResult.llm_provenance && (
+            <ProvenancePill label="Optimization Provider" provenance={activeResult.llm_provenance} />
           )}
 
           {/* Performance Comparison */}
@@ -440,14 +498,14 @@ export function EvolutionPage() {
                   <thead className="text-[10px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
                     <tr>
                       <th className="py-2 text-left">Metric</th>
-                      <th className="py-2 text-right">v{result.source_version_number}</th>
-                      <th className="py-2 text-right">v{result.generated_version_number}</th>
+                      <th className="py-2 text-right">v{activeResult.source_version_number}</th>
+                      <th className="py-2 text-right">v{activeResult.generated_version_number}</th>
                       <th className="py-2 text-right">Delta</th>
                       <th className="py-2 text-left pl-3">Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60 font-mono">
-                    {result.metric_deltas.map((d) => {
+                    {activeResult.metric_deltas.map((d) => {
                       const fmt = (val: number | null) => {
                         if (val === null || val === undefined) return "N/A";
                         if (d.metric === "average_latency_ms") return formatLatency(val);
@@ -500,7 +558,7 @@ export function EvolutionPage() {
 
             <div className="glass-card rounded-2xl p-5">
               <h3 className="text-sm font-semibold text-slate-200 mb-3">
-                v{result.source_version_number} vs v{result.generated_version_number} Chart (%)
+                v{activeResult.source_version_number} vs v{activeResult.generated_version_number} Chart (%)
               </h3>
               <div className="h-64">
                 <ResponsiveContainer width="100%" height="100%">
@@ -518,12 +576,12 @@ export function EvolutionPage() {
                     />
                     <Legend wrapperStyle={{ fontSize: 11 }} />
                     <Bar
-                      dataKey={`v${result.source_version_number}`}
+                      dataKey={`v${activeResult.source_version_number}`}
                       fill="#64748b"
                       radius={[4, 4, 0, 0]}
                     />
                     <Bar
-                      dataKey={`v${result.generated_version_number}`}
+                      dataKey={`v${activeResult.generated_version_number}`}
                       fill="#22d3ee"
                       radius={[4, 4, 0, 0]}
                     />
@@ -541,24 +599,24 @@ export function EvolutionPage() {
                 Failure Diagnosis
               </h3>
               <p className="text-sm text-slate-200 leading-relaxed">
-                {result.failure_diagnosis.summary}
+                {activeResult.failure_diagnosis.summary}
               </p>
 
               <div className="grid grid-cols-2 gap-3 text-xs">
                 <div className="rounded-lg bg-rose-500/10 border border-rose-500/25 p-3">
                   <div className="text-rose-300 font-semibold">
-                    False Positives ({result.failure_diagnosis.false_positive_cases.length})
+                    False Positives ({activeResult.failure_diagnosis.false_positive_cases.length})
                   </div>
                   <div className="font-mono text-rose-200 mt-1">
-                    {result.failure_diagnosis.false_positive_cases.join(", ") || "None"}
+                    {activeResult.failure_diagnosis.false_positive_cases.join(", ") || "None"}
                   </div>
                 </div>
                 <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 p-3">
                   <div className="text-amber-300 font-semibold">
-                    False Negatives ({result.failure_diagnosis.false_negative_cases.length})
+                    False Negatives ({activeResult.failure_diagnosis.false_negative_cases.length})
                   </div>
                   <div className="font-mono text-amber-200 mt-1">
-                    {result.failure_diagnosis.false_negative_cases.join(", ") || "None"}
+                    {activeResult.failure_diagnosis.false_negative_cases.join(", ") || "None"}
                   </div>
                 </div>
               </div>
@@ -568,7 +626,7 @@ export function EvolutionPage() {
                   Root-Cause Analysis
                 </h4>
                 <ul className="space-y-1.5 text-xs text-slate-300 list-disc list-inside">
-                  {result.failure_diagnosis.root_causes.map((rc, i) => (
+                  {activeResult.failure_diagnosis.root_causes.map((rc, i) => (
                     <li key={i}>{rc}</li>
                   ))}
                 </ul>
@@ -579,7 +637,7 @@ export function EvolutionPage() {
                   Documented Trade-offs
                 </h4>
                 <ul className="space-y-1.5 text-xs text-slate-300 list-disc list-inside">
-                  {result.failure_diagnosis.trade_offs.map((t, i) => (
+                  {activeResult.failure_diagnosis.trade_offs.map((t, i) => (
                     <li key={i}>{t}</li>
                   ))}
                 </ul>
@@ -589,16 +647,16 @@ export function EvolutionPage() {
             {/* Side-by-Side Config Diff */}
             <div className="glass-card rounded-2xl p-6 space-y-4">
               <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
-                Configuration Diff ({result.config_diff.length} changes)
+                Configuration Diff ({activeResult.config_diff.length} changes)
               </h3>
-              {result.config_diff.length === 0 ? (
+              {activeResult.config_diff.length === 0 ? (
                 <p className="text-sm text-slate-400">
-                  No configuration differences between v{result.source_version_number} and v
-                  {result.generated_version_number}.
+                  No configuration differences between v{activeResult.source_version_number} and v
+                  {activeResult.generated_version_number}.
                 </p>
               ) : (
                 <div className="space-y-3 max-h-[440px] overflow-y-auto pr-1">
-                  {result.config_diff.map((entry, idx) => (
+                  {activeResult.config_diff.map((entry, idx) => (
                     <div
                       key={idx}
                       className="rounded-xl bg-slate-900/80 border border-slate-800 p-3.5 text-xs"
@@ -614,7 +672,7 @@ export function EvolutionPage() {
                       <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
                         <div className="rounded bg-rose-500/10 border border-rose-500/20 p-2 text-rose-200 break-words">
                           <div className="text-[10px] text-rose-400 mb-0.5">
-                            v{result.source_version_number}
+                            v{activeResult.source_version_number}
                           </div>
                           {typeof entry.v1_value === "object"
                             ? JSON.stringify(entry.v1_value)
@@ -622,7 +680,7 @@ export function EvolutionPage() {
                         </div>
                         <div className="rounded bg-emerald-500/10 border border-emerald-500/20 p-2 text-emerald-200 break-words">
                           <div className="text-[10px] text-emerald-400 mb-0.5">
-                            v{result.generated_version_number}
+                            v{activeResult.generated_version_number}
                           </div>
                           {typeof entry.v2_value === "object"
                             ? JSON.stringify(entry.v2_value)
@@ -662,14 +720,14 @@ export function EvolutionPage() {
       )}
 
       <ConfirmDialog
-        open={confirmOpen}
-        title={`Approve Version v${result?.generated_version_number ?? ""}?`}
+        open={confirmOpen && Boolean(activeResult)}
+        title={`Approve Version v${activeResult?.generated_version_number ?? ""}?`}
         description={`This will transactionally set v${
-          result?.generated_version_number ?? ""
+          activeResult?.generated_version_number ?? ""
         } as the active approved version for ${
           selectedAgent.name
         }. Historical versions and execution runs remain preserved.`}
-        confirmLabel={`Approve v${result?.generated_version_number ?? ""}`}
+        confirmLabel={`Approve v${activeResult?.generated_version_number ?? ""}`}
         loading={approving}
         onConfirm={() => void handleApprove()}
         onCancel={() => setConfirmOpen(false)}

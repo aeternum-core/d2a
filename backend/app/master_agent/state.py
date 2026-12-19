@@ -1,4 +1,4 @@
-"""LangGraph TypedDict state definitions for D2A Master Agent workflows."""
+"""Domain-agnostic LangGraph TypedDict state definitions for D2A Master Agent workflows."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from typing import Any, TypedDict
 class CreationGraphState(TypedDict, total=False):
     problem_description: str
     requested_agent_name: str | None
+    threshold_overrides: dict[str, Any] | None
+    domain_id: str
     domain_understanding: dict[str, Any]
     selected_tools: list[str]
     evaluation_criteria: list[dict[str, Any]]
@@ -21,13 +23,15 @@ class CreationGraphState(TypedDict, total=False):
 
 
 class ExecutionGraphState(TypedDict, total=False):
+    domain_id: str
     test_case: dict[str, Any]
     agent_spec: dict[str, Any]
     selected_tools: list[str]
     thresholds: dict[str, Any]
+    execution_order: list[str]
     tools_invoked: list[str]
     tool_outputs: dict[str, Any]
-    bottleneck_output: dict[str, Any]
+    synthesis_output: dict[str, Any]
     evidence_report: dict[str, Any]
     predicted_label: bool | None
     missing_data_flags: list[str]
@@ -36,6 +40,7 @@ class ExecutionGraphState(TypedDict, total=False):
 
 class OptimizationGraphState(TypedDict, total=False):
     agent_id: str
+    domain_id: str
     source_version_number: int
     v1_spec: dict[str, Any]
     v1_criteria: list[dict[str, Any]]

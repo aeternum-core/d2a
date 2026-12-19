@@ -1,25 +1,26 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  AlertCircle,
   ArrowRight,
   CheckCircle2,
   Cpu,
   Database,
   FileJson,
+  Layers,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Wrench,
-  AlertCircle,
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import { useApp } from "../context/AppContext";
-import type { BuildAgentResponse } from "../types/api";
+import type { BuildAgentResponse, ThresholdFieldSpec } from "../types/api";
 import { StatusBadge } from "../components/StatusBadge";
 import { ProvenancePill } from "../components/ProvenancePill";
-
-const DEMO_PROMPT =
-  "I want to analyze why a particular urban road section experiences recurring waterlogging during heavy rainfall. I have rainfall intensity and duration records, elevation and slope information, drainage network data, culvert capacity information and site photographs. Build an analysis agent that identifies possible drainage bottlenecks, evaluates supporting evidence, identifies missing information and generates a structured engineering analysis report. The system should avoid unsupported conclusions and clearly distinguish confirmed evidence from alternative hypotheses.";
+import { ThresholdControls } from "../components/ThresholdControls";
+import { BenchmarkDisclosure } from "../components/BenchmarkDisclosure";
 
 const BUILD_STAGES = [
   { id: "understand_domain", label: "Understand Domain" },
@@ -28,31 +29,151 @@ const BUILD_STAGES = [
   { id: "compile_agent_v1", label: "Compile AgentSpec v1" },
 ];
 
+function validateThresholds(
+  fields: ThresholdFieldSpec[],
+  values: Record<string, unknown>
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  for (const field of fields) {
+    if (!field.configurable) continue;
+    const val = values[field.key];
+    if (field.type === "number" || field.type === "integer") {
+      if (val === "" || val === null || val === undefined || typeof val !== "number" || Number.isNaN(val)) {
+        errors[field.key] = "Enter a valid numeric value.";
+        continue;
+      }
+      if (field.type === "integer" && !Number.isInteger(val)) {
+        errors[field.key] = "Must be a whole integer.";
+        continue;
+      }
+      if (field.minimum !== null && field.minimum !== undefined && val < field.minimum) {
+        errors[field.key] = `Must be at least ${field.minimum}.`;
+      } else if (field.maximum !== null && field.maximum !== undefined && val > field.maximum) {
+        errors[field.key] = `Must be at most ${field.maximum}.`;
+      }
+    } else if (field.type === "enum" && field.enum_values?.length) {
+      if (!field.enum_values.includes(val)) {
+        errors[field.key] = "Select one of the allowed values.";
+      }
+    }
+  }
+  return errors;
+}
+
+function formatThresholdValue(val: unknown): string {
+  if (typeof val === "boolean") return val ? "Enabled" : "Disabled";
+  if (typeof val === "number") return Number.isInteger(val) ? String(val) : val.toFixed(2);
+  if (val === null || val === undefined) return "—";
+  return String(val);
+}
+
 export function BuilderPage() {
   const navigate = useNavigate();
-  const { setSelectedAgentId, refreshAgents, pushToast } = useApp();
+  const {
+    domains,
+    domainsLoading,
+    domainsError,
+    refreshDomains,
+    selectedDomainId,
+    setSelectedDomainId,
+    selectedDomain,
+    setSelectedAgentId,
+    refreshAgents,
+    pushToast,
+  } = useApp();
 
   const [problemDescription, setProblemDescription] = useState("");
   const [agentName, setAgentName] = useState("");
+  const [thresholdValues, setThresholdValues] = useState<Record<string, unknown>>({});
+  const [thresholdErrors, setThresholdErrors] = useState<Record<string, string>>({});
+  const [showThresholds, setShowThresholds] = useState(false);
+
   const [building, setBuilding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<BuildAgentResponse | null>(null);
 
+  // Sync threshold defaults and clear stale compiled spec whenever the selected domain changes
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+    if (!selectedDomain) {
+      setThresholdValues({});
+      setThresholdErrors({});
+      return;
+    }
+    const defaults: Record<string, unknown> = {
+      ...(selectedDomain.default_v1_thresholds ?? {}),
+    };
+    for (const f of selectedDomain.threshold_fields ?? []) {
+      if (!(f.key in defaults) && f.default !== undefined) {
+        defaults[f.key] = f.default;
+      }
+    }
+    setThresholdValues(defaults);
+    setThresholdErrors({});
+  }, [selectedDomain]);
+
   const handleLoadDemo = () => {
-    setProblemDescription(DEMO_PROMPT);
-    setAgentName("Urban Waterlogging Analysis Agent");
+    if (!selectedDomain) return;
+    setProblemDescription(selectedDomain.demo_prompt);
+    setAgentName(`${selectedDomain.name} Agent`);
     setError(null);
   };
 
+  const handleResetThresholds = () => {
+    if (!selectedDomain) return;
+    setThresholdValues({ ...(selectedDomain.default_v1_thresholds ?? {}) });
+    setThresholdErrors({});
+  };
+
+  const handleThresholdChange = (key: string, value: unknown) => {
+    setThresholdValues((prev) => ({ ...prev, [key]: value }));
+    setThresholdErrors((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
   const handleBuild = async () => {
+    if (!selectedDomain) {
+      setError("Please select a registered domain before building an agent.");
+      return;
+    }
     if (problemDescription.trim().length < 15) {
       setError("Please describe the domain problem in at least 15 characters.");
       return;
     }
+
+    const fields = selectedDomain.threshold_fields ?? [];
+    const tErrors = validateThresholds(fields, thresholdValues);
+    if (Object.keys(tErrors).length > 0) {
+      setThresholdErrors(tErrors);
+      setShowThresholds(true);
+      setError("Please fix the highlighted threshold configuration values.");
+      return;
+    }
+
+    // Only transmit explicit overrides that differ from defaults (backend remains final authority)
+    const defaults = selectedDomain.default_v1_thresholds ?? {};
+    const overrides: Record<string, unknown> = {};
+    for (const f of fields) {
+      if (!f.configurable) continue;
+      if (thresholdValues[f.key] !== defaults[f.key]) {
+        overrides[f.key] = thresholdValues[f.key];
+      }
+    }
+
     setBuilding(true);
     setError(null);
     try {
-      const built = await api.buildAgent(problemDescription.trim(), agentName.trim() || undefined);
+      const built = await api.buildAgent(
+        problemDescription.trim(),
+        agentName.trim() || undefined,
+        selectedDomain.id,
+        Object.keys(overrides).length > 0 ? overrides : undefined
+      );
       setResult(built);
       await refreshAgents();
       setSelectedAgentId(built.agent.id);
@@ -83,9 +204,9 @@ export function BuilderPage() {
             Agent Builder
           </h1>
           <p className="text-sm text-slate-400 mt-1 max-w-2xl">
-            Describe a real-world domain problem in natural language. The Master Agent compiles
-            it into an executable AgentSpec v1 with allowlisted deterministic tools and
-            machine-evaluable criteria.
+            Choose a registered domain and describe your real-world problem in natural language.
+            The Master Agent compiles it into an executable AgentSpec v1 using allowlisted
+            deterministic tools and machine-evaluable criteria.
           </p>
         </div>
         {result && (
@@ -99,22 +220,132 @@ export function BuilderPage() {
         )}
       </div>
 
-      {/* Input Card */}
+      {/* Dynamic Domain Selector */}
+      <section className="glass-card rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-cyan-400" />
+            <h2 className="text-sm font-semibold text-slate-100">
+              1. Select Registered Domain
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshDomains()}
+            disabled={domainsLoading}
+            className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-cyan-300 transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${domainsLoading ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+        </div>
+
+        {domainsLoading && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {[1, 2].map((i) => (
+              <div key={i} className="rounded-xl bg-slate-900/60 border border-slate-800 p-4 animate-pulse space-y-2">
+                <div className="h-4 w-1/2 bg-slate-800 rounded" />
+                <div className="h-3 w-full bg-slate-800/70 rounded" />
+                <div className="h-3 w-2/3 bg-slate-800/70 rounded" />
+              </div>
+            ))}
+          </div>
+        )}
+
+        {!domainsLoading && domainsError && (
+          <div
+            role="alert"
+            className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-4 text-sm text-rose-200 flex items-start gap-2.5"
+          >
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-medium">Unable to load registered domains from the backend.</p>
+              <p className="text-xs text-rose-300/90 mt-1">{domainsError}</p>
+            </div>
+          </div>
+        )}
+
+        {!domainsLoading && !domainsError && domains.length === 0 && (
+          <div className="rounded-xl bg-slate-900/60 border border-slate-800 p-6 text-center text-sm text-slate-400">
+            No domains are currently registered in the backend. Register a domain bundle before
+            building an agent.
+          </div>
+        )}
+
+        {!domainsLoading && !domainsError && domains.length > 0 && (
+          <div
+            role="radiogroup"
+            aria-label="Registered domains"
+            className="grid grid-cols-1 md:grid-cols-2 gap-3"
+          >
+            {domains.map((domain) => {
+              const isSelected = domain.id === selectedDomainId;
+              return (
+                <button
+                  key={domain.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  onClick={() => {
+                    setSelectedDomainId(domain.id);
+                    setError(null);
+                  }}
+                  className={`text-left rounded-xl p-4 border transition-all ${
+                    isSelected
+                      ? "bg-cyan-500/10 border-cyan-500/60 ring-1 ring-cyan-500/30"
+                      : "bg-slate-900/60 border-slate-800 hover:border-slate-600"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold text-white">{domain.name}</div>
+                      <div className="text-[11px] font-mono text-cyan-400/90 mt-0.5">
+                        {domain.id}
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
+                      {domain.tools.length} tools · {domain.dataset_case_count} cases
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+                    {domain.description}
+                  </p>
+                  <div className="flex flex-wrap gap-1.5 mt-3">
+                    {domain.capabilities.slice(0, 4).map((cap) => (
+                      <span
+                        key={cap}
+                        className="px-2 py-0.5 rounded text-[10px] bg-slate-950/70 text-slate-300 border border-slate-800"
+                      >
+                        {cap.replace(/_/g, " ")}
+                      </span>
+                    ))}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Problem & Threshold Input Card */}
       <section className="glass-card rounded-2xl p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <label
             htmlFor="domain-problem-input"
             className="text-sm font-semibold text-slate-100"
           >
-            Natural-Language Domain Problem
+            2. Natural-Language Domain Problem
           </label>
           <button
             type="button"
+            disabled={!selectedDomain}
             onClick={handleLoadDemo}
-            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30 transition-colors self-start sm:self-auto"
+            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-cyan-300 border border-cyan-500/30 transition-colors self-start sm:self-auto"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            Load Urban Waterlogging Demo Prompt
+            {selectedDomain
+              ? `Load ${selectedDomain.name} Demo Prompt`
+              : "Load Domain Demo Prompt"}
           </button>
         </div>
 
@@ -128,8 +359,15 @@ export function BuilderPage() {
               className="w-full rounded-lg bg-slate-950/70 border border-slate-700/80 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
             />
           </div>
-          <div className="flex items-center justify-end text-xs text-slate-500">
-            LangGraph pipeline: 4 orchestration nodes
+          <div className="flex items-center justify-end text-xs text-slate-400">
+            {selectedDomain ? (
+              <span>
+                Selected:{" "}
+                <strong className="text-cyan-300 font-medium">{selectedDomain.name}</strong>
+              </span>
+            ) : (
+              <span>No domain selected</span>
+            )}
           </div>
         </div>
 
@@ -138,9 +376,33 @@ export function BuilderPage() {
           rows={5}
           value={problemDescription}
           onChange={(e) => setProblemDescription(e.target.value)}
-          placeholder="Example: I want to analyze recurring urban road waterlogging during heavy rainfall using rainfall, elevation, slope, drainage network, and culvert capacity records..."
+          placeholder="Describe the real-world problem, available data, expected outputs, constraints, and what the agent should avoid..."
           className="w-full rounded-xl bg-slate-950/75 border border-slate-700/80 p-4 text-sm text-slate-100 placeholder:text-slate-500 leading-relaxed focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500/30"
         />
+
+        {/* Optional Dynamic Threshold Configuration */}
+        {selectedDomain && (selectedDomain.threshold_fields?.length ?? 0) > 0 && (
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={() => setShowThresholds((prev) => !prev)}
+              className="text-xs font-medium text-cyan-300 hover:text-cyan-200 underline underline-offset-4"
+            >
+              {showThresholds
+                ? "Hide Threshold Configuration"
+                : `Customize Domain Thresholds (${selectedDomain.threshold_fields?.length ?? 0} parameters)`}
+            </button>
+            {showThresholds && (
+              <ThresholdControls
+                fields={selectedDomain.threshold_fields ?? []}
+                values={thresholdValues}
+                errors={thresholdErrors}
+                onChange={handleThresholdChange}
+                onReset={handleResetThresholds}
+              />
+            )}
+          </div>
+        )}
 
         {error && (
           <div
@@ -179,7 +441,7 @@ export function BuilderPage() {
           <button
             type="button"
             onClick={() => void handleBuild()}
-            disabled={building}
+            disabled={building || !selectedDomain}
             className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-60 text-white font-semibold text-sm shadow-lg shadow-cyan-950/50 transition-all shrink-0"
           >
             {building ? (
@@ -207,7 +469,7 @@ export function BuilderPage() {
             No compiled specification yet
           </h2>
           <p className="text-sm text-slate-400 mt-1.5 max-w-md mx-auto">
-            Load the Urban Waterlogging demo prompt (or enter your own domain description) and
+            Select a registered domain, load its demo prompt (or describe your own problem), and
             click <strong className="text-slate-200">Build Agent</strong> to invoke the Master
             Agent compiler.
           </p>
@@ -228,6 +490,8 @@ export function BuilderPage() {
 
       {result && !building && (
         <div className="space-y-6">
+          <BenchmarkDisclosure />
+
           {/* Summary Banner */}
           <div className="glass-card rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 border-l-4 border-l-cyan-400">
             <div>
@@ -248,15 +512,16 @@ export function BuilderPage() {
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1.5">
-                Domain: <span className="text-slate-200">{result.agent_spec.domain}</span> ·{" "}
-                {result.llm_mode_notice}
+                Domain: <span className="text-slate-200">{result.agent_spec.domain}</span>
+                {result.agent_spec.domain_id && (
+                  <span className="font-mono text-slate-500"> ({result.agent_spec.domain_id})</span>
+                )}{" "}
+                · {result.llm_mode_notice}
               </p>
             </div>
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
-              <div className="flex items-center gap-2 text-xs font-mono text-slate-300 bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800 shrink-0">
-                <Database className="w-3.5 h-3.5 text-emerald-400" />
-                Persisted ID: {result.agent.id.slice(0, 8)}…
-              </div>
+            <div className="flex items-center gap-2 text-xs font-mono text-slate-300 bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800 shrink-0">
+              <Database className="w-3.5 h-3.5 text-emerald-400" />
+              Persisted ID: {result.agent.id.slice(0, 8)}…
             </div>
           </div>
 
@@ -267,33 +532,31 @@ export function BuilderPage() {
           {/* Workflow Pipeline Visual */}
           <section className="glass-card rounded-2xl p-6">
             <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-400 mb-4">
-              Compiled Execution Architecture
+              Compiled Execution Architecture ({result.agent_spec.workflow_steps.length} steps)
             </h3>
-            <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-3">
-              {result.agent_spec.workflow_steps.map((step, idx) => (
-                <div key={step.step_id} className="flex-1 flex items-center gap-3">
-                  <div className="w-full rounded-xl bg-slate-900/80 border border-slate-700/80 p-3.5 hover:border-cyan-500/40 transition-colors">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-mono uppercase tracking-wider text-cyan-400">
-                        Step {step.order}
-                      </span>
-                      <Wrench className="w-3.5 h-3.5 text-slate-500" />
-                    </div>
-                    <div className="text-sm font-semibold text-slate-100 mt-1">{step.name}</div>
-                    <div className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
-                      {step.tool_name}
-                    </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
+              {result.agent_spec.workflow_steps.map((step) => (
+                <div
+                  key={step.step_id}
+                  className="rounded-xl bg-slate-900/80 border border-slate-700/80 p-3.5 hover:border-cyan-500/40 transition-colors"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-cyan-400">
+                      Step {step.order}
+                    </span>
+                    <Wrench className="w-3.5 h-3.5 text-slate-500" />
                   </div>
-                  {idx < result.agent_spec.workflow_steps.length - 1 && (
-                    <ArrowRight className="hidden lg:block w-4 h-4 text-cyan-500/60 shrink-0" />
-                  )}
+                  <div className="text-sm font-semibold text-slate-100 mt-1">{step.name}</div>
+                  <div className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
+                    {step.tool_name}
+                  </div>
                 </div>
               ))}
             </div>
           </section>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Domain Understanding & Thresholds */}
+            {/* Domain Understanding & Dynamic Thresholds */}
             <section className="glass-card rounded-2xl p-6 space-y-5">
               <div>
                 <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
@@ -320,39 +583,22 @@ export function BuilderPage() {
 
               <div>
                 <h4 className="text-xs font-semibold uppercase tracking-wider text-amber-400 mb-2">
-                  Initial V1 Thresholds & Rules
+                  Active V1 Thresholds & Rules
                 </h4>
                 <div className="grid grid-cols-2 gap-2.5 text-xs font-mono">
-                  <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2.5">
-                    <div className="text-slate-400">Heavy Rain</div>
-                    <div className="text-slate-100 font-semibold mt-0.5">
-                      {result.agent_spec.thresholds.heavy_rainfall_mm_hr} mm/hr
+                  {Object.entries(result.agent_spec.thresholds ?? {}).map(([key, val]) => (
+                    <div
+                      key={key}
+                      className="rounded-lg bg-slate-900/90 border border-slate-800 p-2.5"
+                    >
+                      <div className="text-slate-400 font-sans text-[11px] truncate" title={key}>
+                        {key.replace(/_/g, " ")}
+                      </div>
+                      <div className="text-slate-100 font-semibold mt-0.5">
+                        {formatThresholdValue(val)}
+                      </div>
                     </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2.5">
-                    <div className="text-slate-400">Low Slope</div>
-                    <div className="text-slate-100 font-semibold mt-0.5">
-                      {result.agent_spec.thresholds.low_slope_percent}%
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2.5">
-                    <div className="text-slate-400">Bottleneck DCR</div>
-                    <div className="text-amber-300 font-semibold mt-0.5">
-                      {result.agent_spec.thresholds.bottleneck_dcr_threshold.toFixed(2)}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2.5">
-                    <div className="text-slate-400">Connectivity Gate</div>
-                    <div className="text-slate-100 font-semibold mt-0.5">
-                      {result.agent_spec.thresholds.require_drainage_connectivity ? "Required" : "Not enforced"}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2.5 col-span-2">
-                    <div className="text-slate-400">Rainfall-Only Trigger</div>
-                    <div className="text-slate-100 font-semibold mt-0.5">
-                      {result.agent_spec.thresholds.rainfall_alone_can_trigger ? "Enabled (screening)" : "Disabled"}
-                    </div>
-                  </div>
+                  ))}
                 </div>
               </div>
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 from app.models.schemas import CriterionResult
 
@@ -17,6 +17,7 @@ def evaluate_trace_criteria(
     ground_truth: bool,
     predicted_label: bool | None,
     has_missing_critical_input: bool,
+    default_required_keys: Sequence[str] | None = None,
 ) -> list[CriterionResult]:
     """Evaluate every applicable criterion deterministically on a single trace."""
     results: list[CriterionResult] = []
@@ -69,10 +70,9 @@ def evaluate_trace_criteria(
         elif c_type == "schema_valid":
             required_keys = cfg.get(
                 "required_keys",
-                [
-                    "location_id",
-                    "is_bottleneck",
-                    "risk_classification",
+                list(default_required_keys)
+                if default_required_keys
+                else [
                     "summary",
                     "findings",
                     "evidence_references",

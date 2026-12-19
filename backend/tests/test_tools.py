@@ -21,14 +21,16 @@ from app.master_agent.waterlogging_tools import (
 
 
 def test_tool_registry_allowlist_and_rejection():
-    names = get_registered_tool_names()
-    assert set(names) == {
+    wl_names = get_registered_tool_names(domain_id="urban_waterlogging")
+    assert set(wl_names) == {
         "analyze_rainfall_data",
         "analyze_elevation_slope",
         "check_culvert_capacity",
         "identify_waterlogging_bottlenecks",
         "generate_evidence_report",
     }
+    all_names = get_registered_tool_names()
+    assert set(wl_names).issubset(set(all_names))
     filtered = validate_tool_selection(["analyze_rainfall_data", "invented_fake_tool", "analyze_rainfall_data"])
     assert filtered == ["analyze_rainfall_data"]
 

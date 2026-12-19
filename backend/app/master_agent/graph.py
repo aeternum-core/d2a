@@ -1,4 +1,9 @@
-"""LangGraph StateGraph orchestration for D2A Creation, Execution, and Optimization."""
+"""Domain-agnostic LangGraph StateGraph orchestration for D2A lifecycles.
+
+Creation, Execution, and Optimization operate exclusively through DomainBundle
+contracts, DomainRegistry resolution, and explicit topological tool dependency
+planning — zero domain-specific tool names, thresholds, or conditionals.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +11,14 @@ from typing import Any
 
 from langgraph.graph import END, StateGraph
 
+from app.domains.bootstrap import get_app_registry
+from app.domains.contracts import (
+    DomainBundle,
+    DomainNotFoundError,
+    ToolExecutionError,
+    plan_tool_execution,
+)
+from app.domains.registry import DomainRegistry
 from app.master_agent.architect import compile_agent_v1, select_tools, understand_domain
 from app.master_agent.evaluator import generate_evals
 from app.master_agent.optimizer import diagnose_failures, propose_agent_v2
@@ -14,27 +27,60 @@ from app.master_agent.state import (
     ExecutionGraphState,
     OptimizationGraphState,
 )
-from app.master_agent.tools_registry import execute_tool
 from app.models.schemas import AgentSpec, DomainUnderstanding, FailureDiagnosis
 from app.services.llm_service import LLMService, merge_provenance
 
 
+def _resolve_bundle_for_creation(state: CreationGraphState, registry: DomainRegistry) -> DomainBundle:
+    explicit_id = (state.get("domain_id") or "").strip()
+    if explicit_id:
+        return registry.get(explicit_id)
+
+    matched = registry.find_by_keywords(state.get("problem_description", ""))
+    if matched is not None:
+        return matched
+
+    available = ", ".join(m.id for m in registry.list_metadata()) or "<none>"
+    raise DomainNotFoundError(
+        "Could not determine a registered domain from the problem description. "
+        f"Specify domain_id explicitly. Registered domains: {available}."
+    )
+
+
+def _resolve_bundle_for_optimization(
+    state: OptimizationGraphState, registry: DomainRegistry
+) -> DomainBundle:
+    v1_spec = state.get("v1_spec") or {}
+    return registry.resolve_for_agent(
+        domain_id=state.get("domain_id") or v1_spec.get("domain_id"),
+        agent_domain=v1_spec.get("domain"),
+    )
+
+
 # ============================================================================
-# 1. Agent Creation Graph
+# 1. Domain-Agnostic Agent Creation Graph
 #    understand_domain -> select_tools -> generate_evals -> compile_agent_v1
 # ============================================================================
 
-def build_creation_graph(llm_service: LLMService | None = None):
+def build_creation_graph(
+    llm_service: LLMService | None = None,
+    registry: DomainRegistry | None = None,
+):
     service = llm_service or LLMService()
+    reg = registry or get_app_registry()
 
     def node_understand_domain(state: CreationGraphState) -> dict[str, Any]:
+        bundle = _resolve_bundle_for_creation(state, reg)
         understanding, mode, notice, prov = understand_domain(
-            state["problem_description"], llm_service=service
+            state["problem_description"],
+            bundle=bundle,
+            llm_service=service,
         )
         entries = list(state.get("llm_provenance_entries", [])) + [prov]
         merged = merge_provenance(entries, settings=service.settings)
         steps = list(state.get("workflow_steps_executed", [])) + ["understand_domain"]
         return {
+            "domain_id": bundle.id,
             "domain_understanding": understanding.model_dump(),
             "execution_mode": mode,
             "llm_mode_notice": notice,
@@ -45,15 +91,20 @@ def build_creation_graph(llm_service: LLMService | None = None):
         }
 
     def node_select_tools(state: CreationGraphState) -> dict[str, Any]:
+        bundle = reg.get(state["domain_id"])
         du = DomainUnderstanding.model_validate(state["domain_understanding"])
-        tools = select_tools(du)
+        tools = select_tools(du, bundle=bundle)
         steps = list(state.get("workflow_steps_executed", [])) + ["select_tools"]
         return {"selected_tools": tools, "workflow_steps_executed": steps}
 
     def node_generate_evals(state: CreationGraphState) -> dict[str, Any]:
+        bundle = reg.get(state["domain_id"])
         du = DomainUnderstanding.model_validate(state["domain_understanding"])
         criteria, mode, notice, prov = generate_evals(
-            du, state["selected_tools"], llm_service=service
+            du,
+            state["selected_tools"],
+            bundle=bundle,
+            llm_service=service,
         )
         entries = list(state.get("llm_provenance_entries", [])) + [prov]
         merged = merge_provenance(entries, settings=service.settings)
@@ -69,12 +120,15 @@ def build_creation_graph(llm_service: LLMService | None = None):
         }
 
     def node_compile_agent_v1(state: CreationGraphState) -> dict[str, Any]:
+        bundle = reg.get(state["domain_id"])
         du = DomainUnderstanding.model_validate(state["domain_understanding"])
         spec = compile_agent_v1(
             problem_description=state["problem_description"],
             domain_understanding=du,
             selected_tools=state["selected_tools"],
+            bundle=bundle,
             requested_agent_name=state.get("requested_agent_name"),
+            threshold_overrides=state.get("threshold_overrides"),
         )
         steps = list(state.get("workflow_steps_executed", [])) + ["compile_agent_v1"]
         return {
@@ -97,150 +151,120 @@ def build_creation_graph(llm_service: LLMService | None = None):
 
 
 # ============================================================================
-# 2. Specialized Agent Execution Graph
-#    analyze_inputs -> classify_bottlenecks -> generate_report
+# 2. Domain-Agnostic Execution Graph
+#    plan_dependencies -> execute_tools -> finalize_report
 # ============================================================================
 
-def build_execution_graph():
-    def node_analyze_inputs(state: ExecutionGraphState) -> dict[str, Any]:
-        case = state["test_case"]
-        selected = state.get("selected_tools", [])
-        thresholds = state.get("thresholds", {})
-        invoked: list[str] = []
-        outputs: dict[str, Any] = {}
+def build_execution_graph(
+    bundle: DomainBundle | None = None,
+    registry: DomainRegistry | None = None,
+):
+    reg = registry or get_app_registry()
 
-        if "analyze_rainfall_data" in selected:
-            outputs["analyze_rainfall_data"] = execute_tool(
-                "analyze_rainfall_data",
-                {
-                    "location_id": case["location_id"],
-                    "rainfall_intensity_mm_hr": case["rainfall_intensity_mm_hr"],
-                    "rainfall_duration_hr": case["rainfall_duration_hr"],
-                    "heavy_rainfall_threshold_mm_hr": thresholds.get("heavy_rainfall_mm_hr", 35.0),
-                    "extreme_rainfall_threshold_mm_hr": thresholds.get("extreme_rainfall_mm_hr", 60.0),
-                    "long_duration_threshold_hr": thresholds.get("long_duration_hr", 2.0),
-                },
-            )
-            invoked.append("analyze_rainfall_data")
-
-        if "analyze_elevation_slope" in selected:
-            outputs["analyze_elevation_slope"] = execute_tool(
-                "analyze_elevation_slope",
-                {
-                    "location_id": case["location_id"],
-                    "slope_percent": case.get("slope_percent"),
-                    "elevation_m": case.get("elevation_m"),
-                    "local_depression_cm": case.get("local_depression_cm"),
-                    "low_slope_threshold_percent": thresholds.get("low_slope_percent", 1.5),
-                    "depression_threshold_cm": thresholds.get("depression_depth_cm", 15.0),
-                },
-            )
-            invoked.append("analyze_elevation_slope")
-
-        if "check_culvert_capacity" in selected:
-            outputs["check_culvert_capacity"] = execute_tool(
-                "check_culvert_capacity",
-                {
-                    "location_id": case["location_id"],
-                    "runoff_demand_m3_s": case.get("runoff_demand_m3_s"),
-                    "culvert_capacity_m3_s": case.get("culvert_capacity_m3_s"),
-                    "blockage_ratio": case.get("blockage_ratio"),
-                    "drainage_connected": case.get("drainage_connected"),
-                    "high_blockage_threshold": thresholds.get("high_blockage_ratio", 0.40),
-                    "bottleneck_dcr_threshold": thresholds.get("bottleneck_dcr_threshold", 0.75),
-                    "critical_dcr_threshold": thresholds.get("critical_dcr_threshold", 1.20),
-                },
-            )
-            invoked.append("check_culvert_capacity")
-
-        return {"tools_invoked": invoked, "tool_outputs": outputs}
-
-    def node_classify_bottlenecks(state: ExecutionGraphState) -> dict[str, Any]:
-        case = state["test_case"]
-        outputs = dict(state.get("tool_outputs", {}))
-        invoked = list(state.get("tools_invoked", []))
-        thresholds = state.get("thresholds", {})
-
-        bn_output = execute_tool(
-            "identify_waterlogging_bottlenecks",
-            {
-                "location_id": case["location_id"],
-                "rainfall_analysis": outputs.get("analyze_rainfall_data"),
-                "elevation_analysis": outputs.get("analyze_elevation_slope"),
-                "culvert_analysis": outputs.get("check_culvert_capacity"),
-                "thresholds": thresholds,
-                "site_photo_available": bool(case.get("site_photo_available", False)),
-            },
+    def _get_bundle(state: ExecutionGraphState) -> DomainBundle:
+        if bundle is not None:
+            return bundle
+        spec = state.get("agent_spec") or {}
+        return reg.resolve_for_agent(
+            domain_id=state.get("domain_id") or spec.get("domain_id"),
+            agent_domain=spec.get("domain"),
         )
-        outputs["identify_waterlogging_bottlenecks"] = bn_output
-        invoked.append("identify_waterlogging_bottlenecks")
+
+    def node_plan_dependencies(state: ExecutionGraphState) -> dict[str, Any]:
+        resolved = _get_bundle(state)
+        selected = state.get("selected_tools") or [p.meta.tool_id for p in resolved.tools]
+        plan = plan_tool_execution(
+            resolved.tools,
+            selected_tool_ids=selected,
+            domain_id=resolved.id,
+        )
         return {
-            "tools_invoked": invoked,
-            "tool_outputs": outputs,
-            "bottleneck_output": bn_output,
+            "domain_id": resolved.id,
+            "execution_order": [p.meta.tool_id for p in plan],
         }
 
-    def node_generate_report(state: ExecutionGraphState) -> dict[str, Any]:
+    def node_execute_tools(state: ExecutionGraphState) -> dict[str, Any]:
+        resolved = _get_bundle(state)
         case = state["test_case"]
-        outputs = dict(state.get("tool_outputs", {}))
-        invoked = list(state.get("tools_invoked", []))
-        bn_output = state.get("bottleneck_output", {})
+        thresholds = state.get("thresholds", {})
+        execution_order = state.get("execution_order", [])
+        tool_map = {p.meta.tool_id: p for p in resolved.tools}
 
-        report = execute_tool(
-            "generate_evidence_report",
-            {
-                "location_id": case["location_id"],
-                "location_name": case.get("location_name", ""),
-                "rainfall_analysis": outputs.get("analyze_rainfall_data"),
-                "elevation_analysis": outputs.get("analyze_elevation_slope"),
-                "culvert_analysis": outputs.get("check_culvert_capacity"),
-                "bottleneck_analysis": bn_output,
-                "thresholds": state.get("thresholds", {}),
-            },
-        )
-        outputs["generate_evidence_report"] = report
-        invoked.append("generate_evidence_report")
+        invoked: list[str] = []
+        outputs: dict[str, Any] = {}
+        for tool_id in execution_order:
+            plugin = tool_map[tool_id]
+            # Guarantee every required upstream dependency produced an output
+            missing_upstream = [dep for dep in plugin.meta.depends_on if dep not in outputs]
+            if missing_upstream:
+                raise ToolExecutionError(
+                    f"Tool '{tool_id}' cannot run because upstream dependency output(s) are missing: "
+                    f"{', '.join(missing_upstream)}.",
+                    tool_id=tool_id,
+                )
+            payload = plugin.payload_builder(case, thresholds, outputs)
+            outputs[tool_id] = plugin.execute(payload)
+            invoked.append(tool_id)
+
         return {
             "tools_invoked": invoked,
             "tool_outputs": outputs,
+            "synthesis_output": outputs.get(resolved.synthesis_tool_id, {}),
+        }
+
+    def node_finalize_report(state: ExecutionGraphState) -> dict[str, Any]:
+        resolved = _get_bundle(state)
+        outputs = state.get("tool_outputs", {})
+        report = outputs.get(resolved.report_tool_id, {})
+        label_field = resolved.label_config.predicted_label_field
+        predicted = bool(report[label_field]) if label_field in report else None
+        return {
             "evidence_report": report,
-            "predicted_label": bool(report["is_bottleneck"]),
+            "predicted_label": predicted,
             "missing_data_flags": list(report.get("missing_data_flags", [])),
         }
 
     graph = StateGraph(ExecutionGraphState)
-    graph.add_node("analyze_inputs", node_analyze_inputs)
-    graph.add_node("classify_bottlenecks", node_classify_bottlenecks)
-    graph.add_node("generate_report", node_generate_report)
+    graph.add_node("plan_dependencies", node_plan_dependencies)
+    graph.add_node("execute_tools", node_execute_tools)
+    graph.add_node("finalize_report", node_finalize_report)
 
-    graph.set_entry_point("analyze_inputs")
-    graph.add_edge("analyze_inputs", "classify_bottlenecks")
-    graph.add_edge("classify_bottlenecks", "generate_report")
-    graph.add_edge("generate_report", END)
+    graph.set_entry_point("plan_dependencies")
+    graph.add_edge("plan_dependencies", "execute_tools")
+    graph.add_edge("execute_tools", "finalize_report")
+    graph.add_edge("finalize_report", END)
     return graph.compile()
 
 
 # ============================================================================
-# 3. Optimization Graph
+# 3. Domain-Agnostic Optimization Graph
 #    load_v1_traces -> diagnose_failures -> propose_agent_v2
-#    (followed by run_v2_tests in OptimizationService using DB persistence)
 # ============================================================================
 
-def build_optimization_graph(llm_service: LLMService | None = None):
+def build_optimization_graph(
+    llm_service: LLMService | None = None,
+    registry: DomainRegistry | None = None,
+):
     service = llm_service or LLMService()
+    reg = registry or get_app_registry()
 
     def node_load_v1_traces(state: OptimizationGraphState) -> dict[str, Any]:
-        # Traces are injected from PostgreSQL repository before invoking this graph
+        bundle = _resolve_bundle_for_optimization(state, reg)
         steps = list(state.get("workflow_steps_executed", [])) + ["load_v1_traces"]
-        return {"workflow_steps_executed": steps}
+        return {
+            "domain_id": bundle.id,
+            "workflow_steps_executed": steps,
+        }
 
     def node_diagnose_failures(state: OptimizationGraphState) -> dict[str, Any]:
+        bundle = reg.get(state["domain_id"])
         v1_spec = AgentSpec.model_validate(state["v1_spec"])
         diagnosis, mode, notice, prov = diagnose_failures(
             v1_spec=v1_spec,
             v1_metrics=state["v1_metrics"],
             v1_traces=state["v1_traces"],
             feedback_text=state["feedback_text"],
+            bundle=bundle,
             llm_service=service,
         )
         entries = list(state.get("llm_provenance_entries", [])) + [prov]
@@ -257,6 +281,7 @@ def build_optimization_graph(llm_service: LLMService | None = None):
         }
 
     def node_propose_agent_v2(state: OptimizationGraphState) -> dict[str, Any]:
+        bundle = reg.get(state["domain_id"])
         v1_spec = AgentSpec.model_validate(state["v1_spec"])
         diagnosis = FailureDiagnosis.model_validate(state["failure_diagnosis"])
         next_ver = int(state.get("source_version_number", 1)) + 1
@@ -266,6 +291,7 @@ def build_optimization_graph(llm_service: LLMService | None = None):
             next_version_number=next_ver,
             diagnosis=diagnosis,
             feedback_text=state["feedback_text"],
+            bundle=bundle,
             llm_service=service,
         )
         entries = list(state.get("llm_provenance_entries", [])) + [prov]

@@ -4,11 +4,17 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.db.repository import D2ARepository
 from app.db.session import get_db
+from app.domains.bootstrap import get_app_registry
+from app.domains.contracts import (
+    DomainNotFoundError,
+    ExecutionPlanError,
+    ToolValidationError,
+)
 from app.master_agent.graph import build_optimization_graph
 from app.models.schemas import (
     ConfigDiffEntry,
@@ -31,6 +37,7 @@ logger = get_logger(__name__)
 def optimize_agent(
     agent_id: UUID,
     payload: OptimizeRequest,
+    request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
 ) -> OptimizeResponse:
@@ -93,13 +100,29 @@ def optimize_agent(
         for c in source_version.evaluation_criteria
     ]
 
+    registry = getattr(request.app.state, "domain_registry", None) or get_app_registry()
+    source_spec_dict = source_version.agent_spec or {}
+    source_du = source_version.domain_understanding if isinstance(source_version.domain_understanding, dict) else {}
+    try:
+        bundle = registry.resolve_for_agent(
+            domain_id=source_spec_dict.get("domain_id") or source_du.get("domain_id"),
+            agent_domain=agent.domain,
+            dataset_name=v1_run.dataset_name,
+        )
+    except DomainNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
     llm_service = LLMService()
-    graph = build_optimization_graph(llm_service=llm_service)
+    graph = build_optimization_graph(llm_service=llm_service, registry=registry)
 
     try:
         state = graph.invoke(
             {
                 "agent_id": str(agent_id),
+                "domain_id": bundle.id,
                 "source_version_number": source_version.version_number,
                 "v1_spec": source_version.agent_spec,
                 "v1_criteria": source_criteria,
@@ -109,6 +132,11 @@ def optimize_agent(
                 "workflow_steps_executed": [],
             }
         )
+    except (DomainNotFoundError, ExecutionPlanError, ToolValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     except LLMConfigurationError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -149,12 +177,13 @@ def optimize_agent(
     v2_version = repo.get_version(agent_id, v2_version.id)
     assert v2_version is not None
 
-    # Execute the exact same 12-case benchmark on V2
+    # Execute the exact same domain benchmark on V2
     v2_run, _ = execute_benchmark_for_version(
         repo=repo,
         agent_id=agent_id,
         version=v2_version,
         run_type="optimization_eval",
+        registry=registry,
     )
 
     workflow_steps = list(state.get("workflow_steps_executed", [])) + ["run_v2_tests"]

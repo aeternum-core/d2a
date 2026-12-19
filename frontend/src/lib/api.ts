@@ -4,6 +4,7 @@ import type {
   AgentVersion,
   ApproveVersionResponse,
   BuildAgentResponse,
+  DomainsResponse,
   ExecutionRun,
   ExecutionTrace,
   FeedbackEvent,
@@ -68,16 +69,25 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getHealth: () => request<HealthStatus>("/health"),
 
+  listDomains: () => request<DomainsResponse>("/domains"),
+
   listAgents: () => request<AgentSummary[]>("/agents"),
 
   getAgent: (agentId: string) => request<AgentDetail>(`/agents/${agentId}`),
 
-  buildAgent: (problemDescription: string, agentName?: string) =>
+  buildAgent: (
+    problemDescription: string,
+    agentName?: string,
+    domainId?: string,
+    thresholds?: Record<string, unknown>
+  ) =>
     request<BuildAgentResponse>("/agents/build", {
       method: "POST",
       body: JSON.stringify({
         problem_description: problemDescription,
         agent_name: agentName?.trim() || undefined,
+        domain_id: domainId?.trim() || undefined,
+        thresholds: thresholds && Object.keys(thresholds).length > 0 ? thresholds : undefined,
       }),
     }),
 

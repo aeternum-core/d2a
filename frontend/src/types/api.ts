@@ -98,10 +98,60 @@ export interface HealthStatus {
     case_count?: number;
     positive_count?: number;
     negative_count?: number;
+    domains_loaded?: number;
+    total_cases?: number;
     error?: string;
   };
+  domains_registered?: number;
   tools_registered: number;
   synthetic_disclosure: string;
+}
+
+export interface ThresholdFieldSpec {
+  key: string;
+  label: string;
+  description: string;
+  type: "number" | "integer" | "boolean" | "enum" | "readonly";
+  configurable: boolean;
+  default: unknown;
+  minimum?: number | null;
+  maximum?: number | null;
+  enum_values?: unknown[] | null;
+}
+
+export interface DomainToolMetadata {
+  tool_id: string;
+  name: string;
+  description: string;
+  domain_id: string;
+  stage: "analyze" | "synthesize" | "report";
+  capability_tags: string[];
+  domain_tags?: string[];
+  input_fields?: string[];
+  output_fields?: string[];
+  depends_on?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface DomainSummary {
+  id: string;
+  name: string;
+  description: string;
+  capabilities: string[];
+  demo_prompt: string;
+  example_feedback?: string;
+  dataset_name: string;
+  dataset_case_count: number;
+  dataset_disclosure?: string;
+  label_positive: string;
+  label_negative: string;
+  tools: DomainToolMetadata[];
+  threshold_fields?: ThresholdFieldSpec[];
+  default_v1_thresholds?: Record<string, unknown>;
+}
+
+export interface DomainsResponse {
+  domains: DomainSummary[];
 }
 
 export interface DomainUnderstanding {
@@ -119,23 +169,6 @@ export interface DomainUnderstanding {
   risks_and_limitations: string[];
 }
 
-export interface ThresholdConfig {
-  heavy_rainfall_mm_hr: number;
-  extreme_rainfall_mm_hr: number;
-  long_duration_hr: number;
-  low_slope_percent: number;
-  depression_depth_cm: number;
-  high_blockage_ratio: number;
-  bottleneck_dcr_threshold: number;
-  critical_dcr_threshold: number;
-  require_drainage_connectivity: boolean;
-  rainfall_alone_can_trigger: boolean;
-  require_missing_data_flag: boolean;
-  require_evidence_count: number;
-  require_elevation_confirmation: boolean;
-  min_confidence_for_positive: number;
-}
-
 export interface WorkflowStepSpec {
   step_id: string;
   order: number;
@@ -148,6 +181,7 @@ export interface WorkflowStepSpec {
 export interface AgentSpec {
   agent_name: string;
   domain: string;
+  domain_id?: string | null;
   version_label: string;
   problem_statement: string;
   objective: string;
@@ -156,7 +190,7 @@ export interface AgentSpec {
   selected_tools: string[];
   tool_descriptions: Record<string, string>;
   workflow_steps: WorkflowStepSpec[];
-  thresholds: ThresholdConfig;
+  thresholds: Record<string, unknown>;
   decision_rules: string[];
   constraints: string[];
   safety_requirements: string[];
@@ -336,10 +370,16 @@ export interface ExecutionTrace {
     alternative_hypotheses?: string[];
     missing_data_flags?: string[];
     risk_classification?: string;
+    risk_category?: string;
     inspection_priority?: string;
     confidence?: number;
     uncertainty_flagged?: boolean;
     unsupported_claims?: string[];
+    limitations?: string[];
+    recommended_actions?: string[];
+    regulatory_disclaimer?: string;
+    is_bottleneck?: boolean;
+    is_spoilage_risk?: boolean;
   };
   missing_data_flags: string[];
   criterion_results: CriterionResult[];

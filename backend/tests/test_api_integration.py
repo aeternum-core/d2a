@@ -23,13 +23,23 @@ def test_health_and_tools_endpoints(api_client):
     resp = api_client.get("/health")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["tools_registered"] == 5
+    assert body["domains_registered"] == 2
+    assert body["tools_registered"] == 11
     assert body["dataset"]["case_count"] == 12
+    assert body["dataset"]["total_cases"] == 24
     assert "synthetic" in body["synthetic_disclosure"].lower()
 
     tools_resp = api_client.get("/tools")
     assert tools_resp.status_code == 200
-    assert len(tools_resp.json()["tools"]) == 5
+    assert len(tools_resp.json()["tools"]) == 11
+
+    wl_tools_resp = api_client.get("/tools?domain_id=urban_waterlogging")
+    assert wl_tools_resp.status_code == 200
+    assert len(wl_tools_resp.json()["tools"]) == 5
+
+    cc_tools_resp = api_client.get("/tools?domain_id=cold_chain_monitoring")
+    assert cc_tools_resp.status_code == 200
+    assert len(cc_tools_resp.json()["tools"]) == 6
 
 
 def test_complete_d2a_lifecycle_build_test_optimize_compare_approve(api_client):

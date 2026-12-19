@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 # ============================================================================
@@ -49,6 +49,15 @@ class ThresholdConfig(BaseModel):
     require_elevation_confirmation: bool = False
     min_confidence_for_positive: float = Field(default=0.35, ge=0.0, le=1.0)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_bool_for_numeric_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for name, field_info in cls.model_fields.items():
+                if name in data and isinstance(data[name], bool) and field_info.annotation in (float, int):
+                    raise ValueError(f"{name} must be numeric, not boolean.")
+        return data
+
 
 class WorkflowStepSpec(BaseModel):
     """Declarative step in an AgentSpec execution workflow."""
@@ -66,6 +75,7 @@ class AgentSpec(BaseModel):
 
     agent_name: str
     domain: str
+    domain_id: str | None = None
     version_label: str = "v1"
     problem_statement: str
     objective: str
@@ -74,7 +84,7 @@ class AgentSpec(BaseModel):
     selected_tools: list[str] = Field(default_factory=list)
     tool_descriptions: dict[str, str] = Field(default_factory=dict)
     workflow_steps: list[WorkflowStepSpec] = Field(default_factory=list)
-    thresholds: ThresholdConfig = Field(default_factory=ThresholdConfig)
+    thresholds: dict[str, Any] = Field(default_factory=dict)
     decision_rules: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
     safety_requirements: list[str] = Field(default_factory=list)
@@ -179,7 +189,13 @@ class ExecutionMetrics(BaseModel):
 class BuildAgentRequest(BaseModel):
     problem_description: str = Field(min_length=15, max_length=6000)
     agent_name: str | None = Field(default=None, max_length=120)
+    domain_id: str | None = Field(default=None, max_length=120)
+    thresholds: dict[str, Any] | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class DomainsListResponse(BaseModel):
+    domains: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CriterionResponse(BaseModel):
@@ -385,5 +401,6 @@ class HealthResponse(BaseModel):
     database: dict[str, Any]
     llm: dict[str, Any]
     dataset: dict[str, Any]
+    domains_registered: int = 0
     tools_registered: int
     synthetic_disclosure: str

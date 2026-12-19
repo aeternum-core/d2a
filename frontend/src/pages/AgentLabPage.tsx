@@ -26,10 +26,13 @@ import {
 } from "recharts";
 import { api, formatCurrencyINR, formatLatency, formatPercent } from "../lib/api";
 import { useApp } from "../context/AppContext";
+import { resolveAssessmentStatus } from "../lib/assessmentStatus";
 import type { ExecutionRun, ExecutionTrace, TraceFilter } from "../types/api";
 import { MetricCard } from "../components/MetricCard";
 import { ConfusionMatrix } from "../components/ConfusionMatrix";
 import { OutcomeBadge, StatusBadge } from "../components/StatusBadge";
+import { AssessmentStatusBadge } from "../components/AssessmentStatusBadge";
+import { BenchmarkDisclosure } from "../components/BenchmarkDisclosure";
 
 const FILTERS: { id: TraceFilter; label: string }[] = [
   { id: "all", label: "All Cases" },
@@ -42,7 +45,7 @@ const FILTERS: { id: TraceFilter; label: string }[] = [
 
 export function AgentLabPage() {
   const navigate = useNavigate();
-  const { selectedAgent, refreshSelectedAgent, pushToast } = useApp();
+  const { domains, selectedAgent, refreshSelectedAgent, pushToast } = useApp();
 
   const [selectedVersionId, setSelectedVersionId] = useState<string>("");
   const [runs, setRuns] = useState<ExecutionRun[]>([]);
@@ -169,6 +172,13 @@ export function AgentLabPage() {
 
   const selectedVersion = selectedAgent.versions.find((v) => v.id === selectedVersionId);
   const metrics = activeRun?.metrics;
+  const agentDomainMeta = domains.find(
+    (d) =>
+      d.id === selectedVersion?.agent_spec?.domain_id ||
+      d.name.toLowerCase() === selectedAgent.domain.toLowerCase()
+  );
+  const positiveLabel = agentDomainMeta?.label_positive ?? "Positive";
+  const negativeLabel = agentDomainMeta?.label_negative ?? "Negative";
 
   // Version comparison chart data from real latest completed runs
   const versionComparisonData = selectedAgent.versions
@@ -314,20 +324,22 @@ export function AgentLabPage() {
 
       {metrics && activeRun && (
         <>
+          <BenchmarkDisclosure />
+
           {/* Metric Cards */}
           <section className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3.5">
             <MetricCard
               label="Precision"
               value={formatPercent(metrics.precision)}
               subtext={`TP ${metrics.true_positives} / (${metrics.true_positives}+${metrics.false_positives})`}
-              tooltip="TP / (TP + FP): Fraction of predicted bottlenecks that are true bottlenecks."
+              tooltip="TP / (TP + FP): Fraction of predicted positive cases that match ground truth."
               accent="cyan"
             />
             <MetricCard
               label="Recall"
               value={formatPercent(metrics.recall)}
               subtext={`TP ${metrics.true_positives} / (${metrics.true_positives}+${metrics.false_negatives})`}
-              tooltip="TP / (TP + FN): Fraction of true bottlenecks successfully detected."
+              tooltip="TP / (TP + FN): Fraction of true positive cases successfully detected."
               accent="blue"
             />
             <MetricCard
@@ -567,7 +579,7 @@ export function AgentLabPage() {
                     <tr>
                       <th className="py-3 px-4 text-left w-10" />
                       <th className="py-3 px-4 text-left">Case ID</th>
-                      <th className="py-3 px-4 text-left">Location</th>
+                      <th className="py-3 px-4 text-left">Entity</th>
                       <th className="py-3 px-4 text-left">Ground Truth</th>
                       <th className="py-3 px-4 text-left">Prediction</th>
                       <th className="py-3 px-4 text-left">Outcome</th>
@@ -578,6 +590,18 @@ export function AgentLabPage() {
                   <tbody className="divide-y divide-slate-800/70">
                     {traces.map((trace) => {
                       const isExpanded = expandedCaseId === trace.case_id;
+                      const complianceTool = Object.values(trace.tool_outputs ?? {}).find(
+                        (out) => typeof out?.compliance_status === "string"
+                      );
+                      const complianceStatus =
+                        typeof complianceTool?.compliance_status === "string"
+                          ? complianceTool.compliance_status
+                          : null;
+                      const resolvedStatus = resolveAssessmentStatus(
+                        trace.evidence_report,
+                        trace.predicted_label,
+                        { positiveLabel, negativeLabel, complianceStatus }
+                      );
                       return (
                         <Fragment key={trace.case_id}>
                           <tr
@@ -601,22 +625,33 @@ export function AgentLabPage() {
                             </td>
                             <td className="py-3 px-4 font-mono text-xs">
                               {trace.ground_truth ? (
-                                <span className="text-rose-300">Bottleneck</span>
+                                <span className="text-rose-300">{positiveLabel}</span>
                               ) : (
-                                <span className="text-slate-400">Normal</span>
+                                <span className="text-slate-400">{negativeLabel}</span>
                               )}
                             </td>
-                            <td className="py-3 px-4 font-mono text-xs">
-                              {trace.predicted_label === null ? (
-                                <span className="text-red-400">Error</span>
-                              ) : trace.predicted_label ? (
-                                <span className="text-amber-300">Bottleneck</span>
-                              ) : (
-                                <span className="text-emerald-300">Normal</span>
-                              )}
+                            <td className="py-3 px-4 text-xs">
+                              <AssessmentStatusBadge status={resolvedStatus} />
                             </td>
                             <td className="py-3 px-4">
-                              <OutcomeBadge outcome={trace.outcome} />
+                              <div className="inline-flex flex-col gap-0.5">
+                                <span
+                                  title={
+                                    resolvedStatus.kind === "indeterminate" &&
+                                    (trace.outcome === "TN" || trace.outcome === "FN")
+                                      ? "Binary benchmark outcome vs ground truth; assessment status is indeterminate due to missing/insufficient evidence."
+                                      : undefined
+                                  }
+                                >
+                                  <OutcomeBadge outcome={trace.outcome} />
+                                </span>
+                                {resolvedStatus.kind === "indeterminate" &&
+                                  (trace.outcome === "TN" || trace.outcome === "FN") && (
+                                    <span className="text-[10px] text-amber-300/90 leading-tight">
+                                      binary label; indeterminate
+                                    </span>
+                                  )}
+                              </div>
                             </td>
                             <td className="py-3 px-4 text-right font-mono text-xs text-slate-300">
                               {formatLatency(trace.latency_ms)}
@@ -648,15 +683,31 @@ export function AgentLabPage() {
                                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                                   {/* Evidence Report */}
                                   <div className="space-y-4">
-                                    <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-4">
-                                      <h4 className="text-xs font-semibold uppercase tracking-wider text-cyan-400 mb-2">
+                                    <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-4 space-y-2.5">
+                                      <h4 className="text-xs font-semibold uppercase tracking-wider text-cyan-400">
                                         Evidence Report Summary
                                       </h4>
+                                      <AssessmentStatusBadge status={resolvedStatus} showDetail />
                                       <p className="text-xs text-slate-200 leading-relaxed">
                                         {trace.evidence_report.summary}
                                       </p>
+                                      {complianceStatus && (
+                                        <div className="rounded-lg bg-slate-950/80 border border-slate-800 px-3 py-2 text-[11px] text-slate-300">
+                                          <span className="font-semibold text-slate-200">
+                                            Handling / logger compliance:{" "}
+                                          </span>
+                                          <span className="font-mono text-cyan-300">
+                                            {complianceStatus}
+                                          </span>
+                                          <span className="text-slate-400">
+                                            {" "}
+                                            — covers handling and logger telemetry rules only, not
+                                            overall thermal safety.
+                                          </span>
+                                        </div>
+                                      )}
                                       {trace.missing_data_flags.length > 0 && (
-                                        <div className="mt-3 flex flex-wrap gap-1.5">
+                                        <div className="flex flex-wrap gap-1.5">
                                           {trace.missing_data_flags.map((flag) => (
                                             <span
                                               key={flag}
@@ -667,7 +718,42 @@ export function AgentLabPage() {
                                           ))}
                                         </div>
                                       )}
+                                      {trace.evidence_report.regulatory_disclaimer && (
+                                        <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-200 leading-relaxed">
+                                          {trace.evidence_report.regulatory_disclaimer}
+                                        </div>
+                                      )}
                                     </div>
+
+                                    {trace.evidence_report.recommended_actions &&
+                                      trace.evidence_report.recommended_actions.length > 0 && (
+                                        <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-4">
+                                          <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                                            Recommended Actions
+                                          </h4>
+                                          <ul className="space-y-1 text-xs text-slate-300 list-disc list-inside">
+                                            {trace.evidence_report.recommended_actions.map(
+                                              (act, idx) => (
+                                                <li key={idx}>{act}</li>
+                                              )
+                                            )}
+                                          </ul>
+                                        </div>
+                                      )}
+
+                                    {trace.evidence_report.limitations &&
+                                      trace.evidence_report.limitations.length > 0 && (
+                                        <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-4">
+                                          <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                                            Limitations
+                                          </h4>
+                                          <ul className="space-y-1 text-xs text-slate-300 list-disc list-inside">
+                                            {trace.evidence_report.limitations.map((lim, idx) => (
+                                              <li key={idx}>{lim}</li>
+                                            ))}
+                                          </ul>
+                                        </div>
+                                      )}
 
                                     <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-4">
                                       <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
@@ -719,18 +805,7 @@ export function AgentLabPage() {
                                         ))}
                                       </div>
                                       <pre className="text-[11px] font-mono text-slate-300 bg-slate-950/90 rounded-lg p-3 overflow-x-auto max-h-48 border border-slate-800">
-                                        {JSON.stringify(
-                                          {
-                                            rainfall: trace.tool_outputs.analyze_rainfall_data?.rainfall_stress_level,
-                                            slope_class: trace.tool_outputs.analyze_elevation_slope?.slope_classification,
-                                            dcr: trace.tool_outputs.check_culvert_capacity?.demand_to_capacity_ratio,
-                                            drainage_connected: trace.tool_outputs.check_culvert_capacity?.drainage_connected,
-                                            triggered_rules:
-                                              trace.tool_outputs.identify_waterlogging_bottlenecks?.triggered_rules,
-                                          },
-                                          null,
-                                          2
-                                        )}
+                                        {JSON.stringify(trace.tool_outputs, null, 2)}
                                       </pre>
                                     </div>
 

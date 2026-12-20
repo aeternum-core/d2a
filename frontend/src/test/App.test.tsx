@@ -1489,4 +1489,137 @@ describe("D2A Frontend Workflows", () => {
     expect(screen.queryByText("Core Analytical Tools Executed")).not.toBeInTheDocument();
     expect((screen.getByLabelText(/Custom problem description/i) as HTMLTextAreaElement).value).toContain("Monitor library inventory");
   });
+
+  it("hides registered empty-state box on Custom tab and shows it on Registered tab", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return new Response(JSON.stringify(mockHealth), { status: 200 });
+      if (url.endsWith("/domains")) return new Response(JSON.stringify({ domains: mockDomains }), { status: 200 });
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /Create Custom Agent \(Any Domain\)/i })).toHaveAttribute(
+        "aria-selected",
+        "true"
+      )
+    );
+    expect(screen.queryByText("No compiled specification yet")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: /Registered Reference Domains/i }));
+    expect(screen.getByText("No compiled specification yet")).toBeInTheDocument();
+  });
+
+  it("hydrates Evolution comparison on initial load for matching fingerprints and suppresses chart for false/null", async () => {
+    const baseAgent = {
+      ...mockBuilt.agent,
+      id: "dddddddd-1111-1111-1111-111111111111",
+      name: "Hydration Test Agent",
+      active_version_id: "h-v1",
+    };
+    const makeRun = (id: string, sha: string | null, prec: number) => ({
+      ...mockRunV1,
+      id,
+      metrics: {
+        ...mockRunV1.metrics,
+        precision: prec,
+        recall: 1.0,
+        f1_score: Number(((2 * prec) / (prec + 1)).toFixed(4)),
+        dataset_fingerprint: sha ? { sha256: sha, case_count: 10 } : undefined,
+        split_metrics: {
+          has_holdout: true,
+          tune_case_count: 6,
+          validation_case_count: 4,
+          tune: { ...mockRunV1.metrics, precision: prec, recall: 1.0, f1_score: prec },
+          validation: { ...mockRunV1.metrics, precision: prec, recall: 1.0, f1_score: prec },
+        },
+      },
+    });
+    const makeEvent = (agentId: string) => [
+      {
+        id: "fe-hyd-1",
+        agent_id: agentId,
+        source_version_id: "h-v1",
+        generated_version_id: "h-v2",
+        feedback_text: "Evaluate audit threshold",
+        diagnosis: {
+          summary: "Hydrated diagnosis summary.",
+          false_positive_cases: [],
+          false_negative_cases: [],
+          false_positive_analysis: "",
+          false_negative_analysis: "",
+          failed_criteria_summary: [],
+          missing_evidence_cases: [],
+          root_causes: ["No tune errors"],
+          feedback_interpretation: "",
+          recommended_actions: [],
+          trade_offs: [],
+        },
+        proposed_changes: {
+          change_summary: "HYDRATED_SUMMARY_TEXT",
+          config_diff: [],
+          no_change_justified: true,
+          optimization_scope: "blind_tune_only",
+        },
+        created_at: "2026-12-20T00:00:00Z",
+      },
+    ];
+
+    const scenarios: Array<{ label: string; fp1: string | null; fp2: string | null }> = [
+      { label: "match", fp1: "aaa111bbb222", fp2: "aaa111bbb222" },
+      { label: "mismatch", fp1: "aaa111bbb222", fp2: "ccc333ddd444" },
+      { label: "missing", fp1: null, fp2: null },
+    ];
+
+    for (const sc of scenarios) {
+      vi.restoreAllMocks();
+      const agent = { ...baseAgent, id: `dddddddd-1111-1111-1111-${sc.label === "match" ? "000000000001" : sc.label === "mismatch" ? "000000000002" : "000000000003"}` };
+      const detail = {
+        ...agent,
+        versions: [
+          { ...mockBuilt.version, id: "h-v1", version_number: 1, agent_id: agent.id, agent_spec: mockBuilt.agent_spec, latest_run: makeRun("r-h1", sc.fp1, 0.8), status: "tested" },
+          { ...mockBuilt.version, id: "h-v2", version_number: 2, agent_id: agent.id, agent_spec: { ...mockBuilt.agent_spec, version_label: "v2" }, latest_run: makeRun("r-h2", sc.fp2, 1.0), status: "tested" },
+        ],
+      };
+      localStorage.setItem("d2a_selected_agent_id", agent.id);
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith("/health")) return new Response(JSON.stringify(mockHealth), { status: 200 });
+        if (url.endsWith("/domains")) return new Response(JSON.stringify({ domains: mockDomains }), { status: 200 });
+        if (url.endsWith("/agents")) return new Response(JSON.stringify([agent]), { status: 200 });
+        if (url.endsWith(`/agents/${agent.id}`)) return new Response(JSON.stringify(detail), { status: 200 });
+        if (url.endsWith("/feedback-events")) return new Response(JSON.stringify(makeEvent(agent.id)), { status: 200 });
+        return new Response(JSON.stringify([]), { status: 200 });
+      });
+
+      const { unmount } = render(<App />);
+      const user = userEvent.setup();
+      await user.click(screen.getAllByRole("link", { name: /Evolution/i })[0]);
+      await waitFor(() => {
+        expect(screen.getByRole("heading", { name: /v1 → v2 Comparison/i })).toBeInTheDocument();
+        expect(screen.getAllByText("HYDRATED_SUMMARY_TEXT").length).toBeGreaterThanOrEqual(1);
+        expect(screen.getByTestId("optimization-scope-badge")).toHaveTextContent("blind_tune_only");
+      });
+
+      if (sc.label === "match") {
+        expect(screen.getByText("Genuine Metric Comparison")).toBeInTheDocument();
+        expect(screen.getByText(/v1 vs v2 Chart \(%\)/i)).toBeInTheDocument();
+        expect(screen.queryByTestId("metric-comparison-suppressed")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("dataset-incompatible-banner")).not.toBeInTheDocument();
+      } else if (sc.label === "mismatch") {
+        expect(screen.getByTestId("dataset-incompatible-banner")).toBeInTheDocument();
+        expect(screen.getByTestId("metric-comparison-suppressed")).toBeInTheDocument();
+        expect(screen.queryByText("Genuine Metric Comparison")).not.toBeInTheDocument();
+        expect(screen.queryByText(/v1 vs v2 Chart \(%\)/i)).not.toBeInTheDocument();
+      } else {
+        expect(screen.getByTestId("dataset-compat-unverified")).toBeInTheDocument();
+        expect(screen.getByTestId("metric-comparison-suppressed")).toBeInTheDocument();
+        expect(screen.queryByText("Genuine Metric Comparison")).not.toBeInTheDocument();
+        expect(screen.queryByText(/v1 vs v2 Chart \(%\)/i)).not.toBeInTheDocument();
+      }
+      unmount();
+    }
+  });
 });

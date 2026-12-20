@@ -786,7 +786,7 @@ export function BuilderPage() {
       )}
 
       {/* Output Section */}
-      {!result && !building && (
+      {builderTab === "registered" && !result && !building && (
         <div className="glass-card-subtle rounded-2xl p-10 text-center">
           <div className="w-12 h-12 rounded-xl bg-slate-800/80 border border-slate-700 mx-auto flex items-center justify-center">
             <FileJson className="w-6 h-6 text-slate-400" />

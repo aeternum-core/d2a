@@ -24,7 +24,14 @@ import {
 } from "recharts";
 import { api, formatLatency, formatPercent } from "../lib/api";
 import { useApp } from "../context/AppContext";
-import type { FeedbackEvent, OptimizeResponse } from "../types/api";
+import type {
+  AgentDetail,
+  ExecutionMetrics,
+  FeedbackEvent,
+  LLMProvenance,
+  MetricDelta,
+  OptimizeResponse,
+} from "../types/api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { StatusBadge } from "../components/StatusBadge";
 import { ProvenancePill } from "../components/ProvenancePill";
@@ -40,6 +47,183 @@ const OPT_STEPS = [
   { id: "run_v2_tests", label: "Run Benchmark & Compare" },
 ];
 
+type PersistedProposedChanges = FeedbackEvent["proposed_changes"] & {
+  optimization_scope?: string | null;
+  llm_provenance?: LLMProvenance | null;
+  dataset_compatible?: boolean | null;
+  dataset_compatibility_detail?: string | null;
+  metric_deltas?: MetricDelta[];
+  split_deltas?: { tune?: MetricDelta[] | null; validation?: MetricDelta[] | null } | null;
+  overfitting_warning?: boolean;
+  overfitting_detail?: string | null;
+};
+
+function computeHydratedDeltas(
+  v1: Record<string, unknown>,
+  v2: Record<string, unknown>
+): MetricDelta[] {
+  const specs: Array<[string, string, boolean, boolean]> = [
+    ["precision", "Precision", true, true],
+    ["recall", "Recall", true, true],
+    ["f1_score", "F1 Score", true, true],
+    ["accuracy", "Accuracy", true, true],
+    ["evaluation_score", "Evaluation Score", false, true],
+    ["task_completion_rate", "Task Completion", true, true],
+    ["evidence_completeness_rate", "Evidence Completeness", false, true],
+    ["unsupported_claims_count", "Unsupported Claims", false, false],
+    ["average_latency_ms", "Avg Latency (ms)", false, false],
+  ];
+  return specs.map(([key, label, isRatio, higherIsBetter]) => {
+    const raw1 = v1[key];
+    const raw2 = v2[key];
+    const n1 = typeof raw1 === "number" ? raw1 : null;
+    const n2 = typeof raw2 === "number" ? raw2 : null;
+    const unit = key.includes("latency") ? "ms" : key.includes("count") ? "count" : "%";
+    if (n1 === null || n2 === null) {
+      return {
+        metric: key,
+        label,
+        v1_value: n1,
+        v2_value: n2,
+        absolute_change: null,
+        percentage_point_change: null,
+        unit,
+        improved: null,
+        note: "Undefined in one or both versions (zero denominator).",
+      };
+    }
+    const absDiff = Number((n2 - n1).toFixed(4));
+    const ppDiff = unit === "%" ? Number((isRatio ? absDiff * 100 : absDiff).toFixed(2)) : null;
+    const improved = absDiff === 0 ? null : higherIsBetter ? absDiff > 0 : absDiff < 0;
+    const note =
+      absDiff === 0 ? "No change" : improved ? "Improved" : higherIsBetter ? "Regressed" : "Increased";
+    return {
+      metric: key,
+      label,
+      v1_value: n1,
+      v2_value: n2,
+      absolute_change: absDiff,
+      percentage_point_change: ppDiff,
+      unit,
+      improved,
+      note,
+    };
+  });
+}
+
+function hydrateFromLatestFeedbackEvent(
+  agent: AgentDetail,
+  events: FeedbackEvent[]
+): OptimizeResponse | null {
+  const latest = events.find((ev) => Boolean(ev.generated_version_id));
+  if (!latest || !latest.generated_version_id) return null;
+  const sourceVer = agent.versions.find((v) => v.id === latest.source_version_id);
+  const genVer = agent.versions.find((v) => v.id === latest.generated_version_id);
+  if (!sourceVer?.latest_run?.metrics || !genVer?.latest_run?.metrics) return null;
+
+  const pc = (latest.proposed_changes ?? {}) as PersistedProposedChanges;
+  const v1Metrics = sourceVer.latest_run.metrics;
+  const v2Metrics = genVer.latest_run.metrics;
+  const fp1 = v1Metrics.dataset_fingerprint?.sha256?.trim() || null;
+  const fp2 = v2Metrics.dataset_fingerprint?.sha256?.trim() || null;
+
+  let datasetCompatible: boolean | null;
+  let datasetCompatDetail: string;
+  if (typeof pc.dataset_compatible === "boolean" || pc.dataset_compatible === null) {
+    datasetCompatible = pc.dataset_compatible;
+    datasetCompatDetail =
+      pc.dataset_compatibility_detail ??
+      (datasetCompatible === true
+        ? "Verified same-dataset comparison."
+        : datasetCompatible === false
+        ? "Dataset mismatch: same-dataset metric deltas and comparison chart are suppressed."
+        : "Dataset compatibility could not be verified because one or both runs lack a canonical SHA-256 dataset fingerprint.");
+  } else if (fp1 && fp2) {
+    if (fp1 === fp2) {
+      datasetCompatible = true;
+      datasetCompatDetail = `Verified same-dataset comparison (SHA-256 ${fp1.slice(0, 12)}…).`;
+    } else {
+      datasetCompatible = false;
+      datasetCompatDetail = `Dataset mismatch: v1 fingerprint (${fp1.slice(0, 12)}…) differs from v2 fingerprint (${fp2.slice(0, 12)}…); same-dataset metric deltas and overfitting checks are suppressed.`;
+    }
+  } else {
+    datasetCompatible = null;
+    datasetCompatDetail =
+      "Dataset compatibility could not be verified because one or both runs lack a canonical SHA-256 dataset fingerprint.";
+  }
+
+  const metricDeltas =
+    datasetCompatible === true
+      ? pc.metric_deltas ??
+        computeHydratedDeltas(
+          v1Metrics as unknown as Record<string, unknown>,
+          v2Metrics as unknown as Record<string, unknown>
+        )
+      : [];
+
+  const v1Splits = v1Metrics.split_metrics;
+  const v2Splits = v2Metrics.split_metrics;
+  const splitDeltas =
+    datasetCompatible === true
+      ? pc.split_deltas ??
+        (v1Splits || v2Splits
+          ? {
+              tune:
+                v1Splits?.tune && v2Splits?.tune
+                  ? computeHydratedDeltas(
+                      v1Splits.tune as unknown as Record<string, unknown>,
+                      v2Splits.tune as unknown as Record<string, unknown>
+                    )
+                  : null,
+              validation:
+                v1Splits?.validation && v2Splits?.validation
+                  ? computeHydratedDeltas(
+                      v1Splits.validation as unknown as Record<string, unknown>,
+                      v2Splits.validation as unknown as Record<string, unknown>
+                    )
+                  : null,
+            }
+          : null)
+      : { tune: null, validation: null };
+
+  const hasPersistedContext =
+    Boolean(pc.optimization_scope) ||
+    typeof pc.dataset_compatible !== "undefined" ||
+    Boolean(fp1 || fp2) ||
+    Boolean(pc.change_summary || (pc.config_diff && pc.config_diff.length > 0));
+  if (!hasPersistedContext) return null;
+
+  return {
+    feedback_event_id: latest.id,
+    agent_id: agent.id,
+    source_version_id: sourceVer.id,
+    source_version_number: sourceVer.version_number,
+    generated_version_id: genVer.id,
+    generated_version_number: genVer.version_number,
+    v1_run_id: sourceVer.latest_run.id,
+    v2_run_id: genVer.latest_run.id,
+    failure_diagnosis: latest.diagnosis,
+    v1_config: sourceVer.agent_spec,
+    v2_config: genVer.agent_spec,
+    config_diff: pc.config_diff ?? [],
+    change_summary: pc.change_summary ?? latest.diagnosis?.summary ?? "",
+    v1_metrics: v1Metrics as ExecutionMetrics,
+    v2_metrics: v2Metrics as ExecutionMetrics,
+    metric_deltas: metricDeltas,
+    execution_mode: genVer.execution_mode ?? "custom_spec",
+    llm_mode_notice: "",
+    llm_provenance: pc.llm_provenance ?? genVer.llm_provenance ?? null,
+    workflow_steps_executed: [],
+    no_change_justified: Boolean(pc.no_change_justified),
+    optimization_scope: pc.optimization_scope ?? null,
+    split_deltas: splitDeltas,
+    overfitting_warning: datasetCompatible === true ? Boolean(pc.overfitting_warning) : false,
+    overfitting_detail: pc.overfitting_detail ?? null,
+    dataset_compatible: datasetCompatible,
+    dataset_compatibility_detail: datasetCompatDetail,
+  };
+}
+
 export function EvolutionPage() {
   const navigate = useNavigate();
   const { domains, selectedAgent, refreshSelectedAgent, refreshAgents, pushToast } = useApp();
@@ -49,6 +233,7 @@ export function EvolutionPage() {
   const [optimizing, setOptimizing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<OptimizeResponse | null>(null);
+  const [hydratedResult, setHydratedResult] = useState(false);
   const [history, setHistory] = useState<FeedbackEvent[]>([]);
 
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -57,6 +242,8 @@ export function EvolutionPage() {
   const selectedAgentId = selectedAgent?.id ?? null;
   const activeAgentIdRef = useRef<string | null>(selectedAgentId);
   activeAgentIdRef.current = selectedAgentId;
+  const resultRef = useRef<OptimizeResponse | null>(result);
+  resultRef.current = result;
   // Independent request-ownership tokens:
   // - agentSwitchSeqRef increments ONLY when selectedAgentId changes (never on same-agent object refresh)
   // - historySeqRef guards listFeedbackEvents without invalidating optimize/approve
@@ -77,6 +264,7 @@ export function EvolutionPage() {
     optimizeOpSeqRef.current += 1;
     approveOpSeqRef.current += 1;
     setResult(null);
+    setHydratedResult(false);
     setError(null);
     setConfirmOpen(false);
     setApproving(false);
@@ -112,6 +300,13 @@ export function EvolutionPage() {
           activeAgentIdRef.current === reqAgentId
         ) {
           setHistory(events);
+          if (!resultRef.current || resultRef.current.agent_id !== reqAgentId) {
+            const hydrated = hydrateFromLatestFeedbackEvent(selectedAgent, events);
+            if (hydrated) {
+              setResult(hydrated);
+              setHydratedResult(true);
+            }
+          }
         }
       })
       .catch(() => {
@@ -173,6 +368,7 @@ export function EvolutionPage() {
         return;
       }
       setResult(opt);
+      setHydratedResult(false);
       await refreshSelectedAgent(targetAgentId);
       if (
         agentSwitchSeqRef.current !== switchSeq ||
@@ -324,8 +520,13 @@ export function EvolutionPage() {
     generatedVersion?.status === "approved" ||
     Boolean(activeResult && selectedAgent.approved_version_id === activeResult.generated_version_id);
 
+  const suppressHydratedComparison =
+    Boolean(activeResult) &&
+    (activeResult?.dataset_compatible === false ||
+      (hydratedResult && activeResult?.dataset_compatible === null));
+
   const comparisonChartData =
-    activeResult && activeResult.dataset_compatible !== false
+    activeResult && !suppressHydratedComparison
       ? [
         {
           metric: "Precision",
@@ -675,18 +876,39 @@ export function EvolutionPage() {
           )}
 
           {/* Performance Comparison */}
-          {activeResult.dataset_compatible === false ? (
+          {suppressHydratedComparison ? (
             <section
               data-testid="metric-comparison-suppressed"
-              className="glass-card rounded-2xl p-6 border border-rose-500/35 bg-rose-500/5 space-y-2"
+              className={`glass-card rounded-2xl p-6 space-y-2 border ${
+                activeResult.dataset_compatible === false
+                  ? "border-rose-500/35 bg-rose-500/5"
+                  : "border-amber-500/35 bg-amber-500/5"
+              }`}
             >
-              <h3 className="text-sm font-semibold text-rose-200 flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                Comparison Suppressed
+              <h3
+                className={`text-sm font-semibold flex items-center gap-2 ${
+                  activeResult.dataset_compatible === false ? "text-rose-200" : "text-amber-200"
+                }`}
+              >
+                <AlertCircle
+                  className={`w-4 h-4 shrink-0 ${
+                    activeResult.dataset_compatible === false ? "text-rose-400" : "text-amber-400"
+                  }`}
+                />
+                {activeResult.dataset_compatible === false
+                  ? "Comparison Suppressed"
+                  : "Comparison Chart Suppressed — Unverified Compatibility"}
               </h3>
-              <p className="text-xs text-rose-100/90 leading-relaxed">
-                Metric comparison and chart are suppressed because V1 and V2 were evaluated on
-                different dataset fingerprints. Their results cannot be compared reliably.
+              <p
+                className={`text-xs leading-relaxed ${
+                  activeResult.dataset_compatible === false
+                    ? "text-rose-100/90"
+                    : "text-amber-100/90"
+                }`}
+              >
+                {activeResult.dataset_compatible === false
+                  ? "Metric comparison and chart are suppressed because V1 and V2 were evaluated on different dataset fingerprints. Their results cannot be compared reliably."
+                  : "Metric comparison and chart are suppressed for this persisted history entry because dataset compatibility could not be verified (missing canonical SHA-256 fingerprint in one or both runs)."}
               </p>
             </section>
           ) : (

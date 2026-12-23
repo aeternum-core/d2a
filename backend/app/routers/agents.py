@@ -10,7 +10,12 @@ from sqlalchemy.orm import Session
 from app.custom_agent.capabilities import _coerce_strict_value
 from app.custom_agent.dataset import _build_display_record, compute_dataset_fingerprint
 from app.custom_agent.engine import resolve_parameters
-from app.custom_agent.schemas import CustomSpecError, CustomSpecProfile, DatasetValidationResult
+from app.custom_agent.schemas import (
+    CustomSpecError,
+    CustomSpecProfile,
+    DatasetValidationResult,
+    uncertainty_handled_missing_fields,
+)
 from app.db.repository import D2ARepository
 from app.db.session import get_db
 from app.domains.bootstrap import get_app_registry
@@ -160,6 +165,7 @@ def _build_custom_spec_agent(
                 detail="Dataset bundle row counts do not match the submitted rows.",
             )
 
+        uncertainty_handled = uncertainty_handled_missing_fields(profile)
         for row in ds_obj.rows:
             if not row.valid or row.errors:
                 raise HTTPException(
@@ -173,7 +179,7 @@ def _build_custom_spec_agent(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail=f"Dataset row '{row.case_id}' field '{fdef.name}' failed server validation: {err_msg}",
                     )
-                if coerced is None and fdef.required:
+                if coerced is None and fdef.required and fdef.name not in uncertainty_handled:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail=f"Dataset row '{row.case_id}' is missing required field '{fdef.name}'.",

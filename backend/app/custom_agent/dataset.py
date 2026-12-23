@@ -28,6 +28,7 @@ from app.custom_agent.schemas import (
     DatasetSplit,
     DatasetValidationResult,
     FieldDefinition,
+    uncertainty_handled_missing_fields,
 )
 
 MAX_DATASET_BYTES = 1_048_576  # 1 MB
@@ -303,6 +304,7 @@ def parse_and_validate_dataset(
         )
 
     field_map = {f.name: f for f in profile.input_fields}
+    uncertainty_handled = uncertainty_handled_missing_fields(profile)
     records: list[DatasetCaseRecord] = []
     all_errors: list[DatasetRowError] = []
 
@@ -379,15 +381,16 @@ def parse_and_validate_dataset(
             normalized[fdef.name] = coerced
             if coerced is None and fdef.required:
                 missing_fields.append(fdef.name)
-                e = DatasetRowError(
-                    row_index=idx,
-                    case_id=case_id,
-                    field=fdef.name,
-                    error_type="missing_required",
-                    message=f"Required field '{fdef.name}' is missing.",
-                )
-                row_errors.append(e)
-                all_errors.append(e)
+                if fdef.name not in uncertainty_handled:
+                    e = DatasetRowError(
+                        row_index=idx,
+                        case_id=case_id,
+                        field=fdef.name,
+                        error_type="missing_required",
+                        message=f"Required field '{fdef.name}' is missing.",
+                    )
+                    row_errors.append(e)
+                    all_errors.append(e)
 
         # Target label validation (optional if dataset is unlabeled)
         label_ok, label_val, label_err = _parse_label_value(

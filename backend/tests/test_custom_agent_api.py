@@ -845,3 +845,113 @@ def test_optimize_endpoint_dataset_compatibility_mismatch_and_match(api_client, 
     assert body_mm["overfitting_warning"] is False
     assert "mismatch" in body_mm["dataset_compatibility_detail"].lower()
     assert "mismatch" in body_mm["overfitting_detail"].lower()
+
+
+def test_missing_value_uncertainty_contract_end_to_end_api(api_client):
+    """Validates build/run consistency for required=true + is_missing/flag_uncertainty rules."""
+    profile = {
+        "entity_id_field": "part_id",
+        "entity_name_field": "part_name",
+        "target_label_field": "requires_quality_review",
+        "positive_label": "review_required",
+        "negative_label": "clear",
+        "input_fields": [
+            {"name": "part_id", "label": "Part ID", "field_type": "string", "required": True},
+            {"name": "part_name", "label": "Part Name", "field_type": "string", "required": False},
+            {"name": "hardness_hrc", "label": "Hardness", "field_type": "number", "required": True, "minimum": 0.0, "maximum": 100.0},
+            {"name": "grade", "label": "Grade", "field_type": "enum", "required": True, "enum_values": ["A", "B"]},
+        ],
+        "output_fields": [
+            {"name": "requires_quality_review", "label": "Review", "field_type": "boolean", "required": True},
+        ],
+        "parameters": [
+            {"key": "min_hardness", "label": "Min Hardness", "param_type": "number", "default": 58.0, "minimum": 0.0, "maximum": 100.0},
+        ],
+        "rules": [
+            {"rule_id": "low_hardness", "description": "Hardness below 58 HRC.", "field": "hardness_hrc", "operator": "lt", "compare_param": "min_hardness", "effect": "flag_positive"},
+            {"rule_id": "missing_hardness", "description": "Missing hardness_hrc requires manual review.", "field": "hardness_hrc", "operator": "is_missing", "effect": "flag_uncertainty"},
+        ],
+        "capabilities_plan": [
+            {"step_id": "val", "order": 1, "capability_id": "validate_schema"},
+            {"step_id": "unc", "order": 2, "capability_id": "check_missing_and_uncertainty", "depends_on": ["val"]},
+            {"step_id": "eval", "order": 3, "capability_id": "evaluate_declarative_rules", "depends_on": ["unc"]},
+            {"step_id": "rep", "order": 4, "capability_id": "generate_structured_report", "depends_on": ["eval"]},
+        ],
+        "unsupported_requirements": ["Live sensor feed"],
+        "external_integration_disclosure": "Batch records only.",
+        "dataset_disclosure": "Synthetic test data.",
+    }
+    cases = [
+        {"case_id": "QC-1", "part_id": "P1", "part_name": "Good", "hardness_hrc": 61.0, "grade": "A", "requires_quality_review": False, "split": "tune"},
+        {"case_id": "QC-2", "part_id": "P2", "part_name": "Low", "hardness_hrc": 55.0, "grade": "A", "requires_quality_review": True, "split": "tune"},
+        {"case_id": "QC-3", "part_id": "P3", "part_name": "Missing", "hardness_hrc": None, "grade": "A", "requires_quality_review": True, "split": "validation"},
+        {"case_id": "QC-4", "part_id": "P4", "part_name": "Clear", "hardness_hrc": 62.0, "grade": "B", "requires_quality_review": False, "split": "validation"},
+    ]
+
+    val_resp = api_client.post(
+        "/custom-agents/validate-dataset",
+        json={"raw_payload": json.dumps(cases), "source_format": "json", "custom_profile": profile, "source_type": "synthetic_generated"},
+    )
+    assert val_resp.status_code == 200
+    bundle = val_resp.json()
+    assert bundle["execution_ready"] is True
+    assert bundle["invalid_rows"] == 0
+    assert bundle["rows"][2]["normalized_record"]["hardness_hrc"] is None
+
+    # Same unchanged dataset MUST pass server-side build validation
+    build_resp = api_client.post(
+        "/agents/build",
+        json={
+            "problem_description": "Precision part QC missing measurement uncertainty contract test.",
+            "agent_name": "QC Contract Test Agent",
+            "agent_domain": "Manufacturing Quality Control",
+            "spec_mode": "custom_spec",
+            "custom_profile": profile,
+            "dataset_bundle": bundle,
+        },
+    )
+    assert build_resp.status_code == 201, build_resp.text
+    built = build_resp.json()
+
+    # Tampered fingerprint MUST still fail HTTP 400
+    tampered = json.loads(json.dumps(bundle))
+    tampered["dataset_fingerprint"] = "0" * 64
+    assert api_client.post(
+        "/agents/build",
+        json={
+            "problem_description": "Tampered fingerprint check with uncertainty rule.",
+            "spec_mode": "custom_spec",
+            "custom_profile": profile,
+            "dataset_bundle": tampered,
+        },
+    ).status_code == 400
+
+    # Spoofed readiness on unhandled required field ('grade') MUST still fail HTTP 400
+    spoofed = json.loads(json.dumps(bundle))
+    spoofed["rows"][0]["normalized_record"]["grade"] = None
+    spoofed["execution_ready"] = True
+    assert api_client.post(
+        "/agents/build",
+        json={
+            "problem_description": "Spoofed readiness check on unhandled required grade.",
+            "spec_mode": "custom_spec",
+            "custom_profile": profile,
+            "dataset_bundle": spoofed,
+        },
+    ).status_code == 400
+
+    # Execute V1 and inspect trace uncertainty propagation + ordinary determinate outcomes
+    run_resp = api_client.post(
+        f"/agents/{built['agent']['id']}/versions/{built['version']['id']}/run-tests",
+        json={"run_type": "benchmark"},
+    )
+    assert run_resp.status_code == 201, run_resp.text
+    traces = {t["case_id"]: t for t in api_client.get(f"/runs/{run_resp.json()['id']}/traces").json()}
+    assert traces["QC-1"]["outcome"] == "TN"
+    assert traces["QC-2"]["outcome"] == "TP"
+    assert traces["QC-4"]["outcome"] == "TN"
+    assert traces["QC-3"]["has_missing_evidence"] is True
+    assert traces["QC-3"]["evidence_report"]["uncertainty_flagged"] is True
+    assert traces["QC-3"]["evidence_report"]["risk_category"] == "indeterminate_needs_review"
+    assert "Indeterminate — Needs Review" in traces["QC-3"]["evidence_report"]["summary"]
+    assert any("hardness_hrc" in f for f in traces["QC-3"]["evidence_report"]["findings"])

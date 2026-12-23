@@ -35,6 +35,9 @@ Safety rules:
   be lowercase snake_case matching ^[a-z][a-z0-9_]*$.
 - Every compare_param must match a declared parameter key.
 - Every depends_on must reference an earlier/existing step_id without cycles.
+- Fields that have explicit is_missing rules with effect="flag_uncertainty" should normally
+  be marked required: false, because missing measurements are handled as uncertainty rather
+  than fabricated or rejected values.
 - Explicitly list requirements that cannot be satisfied by declarative primitives
   (e.g., live third-party APIs, barcode scanners, image recognition, live DB sync)
   inside unsupported_requirements and explain them in external_integration_disclosure.

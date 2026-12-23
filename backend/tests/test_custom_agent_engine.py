@@ -573,3 +573,168 @@ def test_custom_agent_module_contains_zero_eval_exec_or_dynamic_imports():
                 assert node.func.id not in forbidden, (
                     f"Forbidden call '{node.func.id}' found in {py_file.name}:{node.lineno}"
                 )
+
+
+def _build_missing_value_contract_profile(
+    *,
+    uncertainty_rule_effect: str = "flag_uncertainty",
+    include_hardness_rule: bool = True,
+    include_entity_id_rule: bool = False,
+) -> CustomSpecProfile:
+    rules: list[DeclarativeRule] = [
+        DeclarativeRule(
+            rule_id="min_hardness",
+            description="Hardness below 58 HRC requires review.",
+            field="hardness_hrc",
+            operator="lt",
+            compare_param="min_hardness",
+            effect="flag_positive",
+        ),
+    ]
+    if include_hardness_rule:
+        rules.append(
+            DeclarativeRule(
+                rule_id="missing_hardness",
+                description="Missing hardness_hrc measurement requires manual review.",
+                field="hardness_hrc",
+                operator="is_missing",
+                effect=uncertainty_rule_effect,  # type: ignore[arg-type]
+            )
+        )
+    if include_entity_id_rule:
+        rules.append(
+            DeclarativeRule(
+                rule_id="missing_part_id",
+                description="Missing part_id.",
+                field="part_id",
+                operator="is_missing",
+                effect="flag_uncertainty",
+            )
+        )
+    return CustomSpecProfile(
+        entity_id_field="part_id",
+        target_label_field="requires_quality_review",
+        positive_label="review_required",
+        negative_label="clear",
+        input_fields=[
+            FieldDefinition(name="part_id", label="Part ID", field_type="string", required=True),
+            FieldDefinition(
+                name="hardness_hrc",
+                label="Hardness (HRC)",
+                field_type="number",
+                required=True,
+                minimum=0.0,
+                maximum=100.0,
+            ),
+            FieldDefinition(
+                name="grade",
+                label="Grade",
+                field_type="enum",
+                required=True,
+                enum_values=["A", "B"],
+            ),
+        ],
+        output_fields=[
+            FieldDefinition(name="requires_quality_review", label="Review", field_type="boolean", required=True),
+        ],
+        parameters=[
+            ParameterDefinition(key="min_hardness", label="Min Hardness", param_type="number", default=58.0, minimum=0.0, maximum=100.0),
+        ],
+        rules=rules,
+        capabilities_plan=[
+            CapabilityStep(step_id="val", order=1, capability_id="validate_schema"),
+            CapabilityStep(step_id="unc", order=2, capability_id="check_missing_and_uncertainty", depends_on=["val"]),
+            CapabilityStep(step_id="eval", order=3, capability_id="evaluate_declarative_rules", depends_on=["unc"]),
+            CapabilityStep(step_id="rep", order=4, capability_id="generate_structured_report", depends_on=["eval"]),
+        ],
+    )
+
+
+def test_missing_value_contract_shared_helper_and_validation_cases():
+    from app.custom_agent.schemas import uncertainty_handled_missing_fields
+
+    # A. Explicit is_missing + flag_uncertainty allows absent, null, and empty string (keeps None!)
+    profile = _build_missing_value_contract_profile(include_entity_id_rule=True)
+    # entity_id_field MUST remain excluded even when referenced by an uncertainty rule
+    assert uncertainty_handled_missing_fields(profile) == {"hardness_hrc"}
+
+    json_rows = [
+        {"case_id": "M1", "part_id": "P-1", "grade": "A", "requires_quality_review": True},  # absent
+        {"case_id": "M2", "part_id": "P-2", "hardness_hrc": None, "grade": "A", "requires_quality_review": True},  # null
+        {"case_id": "M3", "part_id": "P-3", "hardness_hrc": 61.0, "grade": "B", "requires_quality_review": False},  # valid
+    ]
+    res_json = parse_and_validate_dataset(raw_payload=json.dumps(json_rows), source_format="json", profile=profile)
+    assert res_json.execution_ready is True
+    assert res_json.invalid_rows == 0
+    assert res_json.rows[0].normalized_record["hardness_hrc"] is None
+    assert res_json.rows[1].normalized_record["hardness_hrc"] is None
+    assert "hardness_hrc" in res_json.rows[0].missing_fields
+    assert "hardness_hrc" in res_json.rows[1].missing_fields
+
+    csv_payload = (
+        "case_id,part_id,hardness_hrc,grade,requires_quality_review\n"
+        "C1,P-10,,A,true\n"
+        "C2,P-11,60.0,A,false\n"
+    )
+    res_csv = parse_and_validate_dataset(raw_payload=csv_payload, source_format="csv", profile=profile)
+    assert res_csv.execution_ready is True
+    assert res_csv.rows[0].normalized_record["hardness_hrc"] is None
+
+    # Execution propagates uncertainty honestly — NEVER defaults missing measurement to 0 or clear
+    exec_out = run_custom_agent_case(profile=profile, case=res_json.rows[1].normalized_record)
+    assert exec_out["uncertainty_flagged"] is True
+    assert exec_out["evidence_report"]["uncertainty_flagged"] is True
+    assert exec_out["evidence_report"]["risk_category"] == "indeterminate_needs_review"
+    assert "Indeterminate — Needs Review" in exec_out["evidence_report"]["summary"]
+    assert any("hardness_hrc" in f for f in exec_out["evidence_report"]["findings"])
+    assert "missing_hardness" in exec_out["tool_outputs"]["eval"]["triggered_rules"]
+    assert "min_hardness" not in exec_out["tool_outputs"]["eval"]["triggered_rules"]
+
+    # Ordinary determinate case remains normal clear
+    clear_out = run_custom_agent_case(profile=profile, case=res_json.rows[2].normalized_record)
+    assert clear_out["predicted_label"] is False
+    assert clear_out["uncertainty_flagged"] is False
+
+    # B. No qualifying uncertainty rule -> missing_required, execution_ready=False
+    no_rule_profile = _build_missing_value_contract_profile(include_hardness_rule=False)
+    assert uncertainty_handled_missing_fields(no_rule_profile) == set()
+    res_no_rule = parse_and_validate_dataset(raw_payload=json.dumps([json_rows[1]]), source_format="json", profile=no_rule_profile)
+    assert res_no_rule.execution_ready is False
+    assert res_no_rule.errors[0].error_type == "missing_required"
+
+    # C. is_missing with wrong effect (add_finding != flag_uncertainty) -> missing_required
+    wrong_eff_profile = _build_missing_value_contract_profile(uncertainty_rule_effect="add_finding")
+    assert uncertainty_handled_missing_fields(wrong_eff_profile) == set()
+    res_wrong = parse_and_validate_dataset(raw_payload=json.dumps([json_rows[1]]), source_format="json", profile=wrong_eff_profile)
+    assert res_wrong.execution_ready is False
+    assert res_wrong.errors[0].error_type == "missing_required"
+
+    # D. Malformed values on uncertainty-handled field MUST remain rejected
+    malformed_json = [
+        {"case_id": "X1", "part_id": "P-X1", "hardness_hrc": True, "grade": "A"},
+        {"case_id": "X2", "part_id": "P-X2", "hardness_hrc": 150.0, "grade": "A"},
+        {"case_id": "X3", "part_id": "P-X3", "hardness_hrc": 60.0, "grade": "Z"},
+    ]
+    res_bad = parse_and_validate_dataset(raw_payload=json.dumps(malformed_json), source_format="json", profile=profile)
+    assert res_bad.execution_ready is False
+    assert res_bad.invalid_rows == 3
+    bad_csv = "case_id,part_id,hardness_hrc,grade\nX4,P-X4,abc,A\n"
+    res_bad_csv = parse_and_validate_dataset(raw_payload=bad_csv, source_format="csv", profile=profile)
+    assert res_bad_csv.execution_ready is False
+    assert res_bad_csv.errors[0].error_type == "type_error"
+    for non_fin in ("NaN", "Infinity"):
+        with pytest.raises(ValueError, match="Non-finite"):
+            parse_and_validate_dataset(
+                raw_payload=f'[{{"case_id":"NF","part_id":"P","hardness_hrc":{non_fin},"grade":"A"}}]',
+                source_format="json",
+                profile=profile,
+            )
+
+    # E. Missing entity_id_field MUST remain rejected even with an uncertainty rule referencing it
+    res_no_id = parse_and_validate_dataset(
+        raw_payload=json.dumps([{"case_id": "E1", "hardness_hrc": 60.0, "grade": "A"}]),
+        source_format="json",
+        profile=profile,
+    )
+    assert res_no_id.execution_ready is False
+    assert any(e.field == "part_id" and e.error_type == "missing_required" for e in res_no_id.errors)

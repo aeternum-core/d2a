@@ -522,6 +522,23 @@ class CustomSpecProfile(BaseModel):
         return self
 
 
+def uncertainty_handled_missing_fields(profile: CustomSpecProfile) -> set[str]:
+    """Return input field names explicitly covered by an is_missing -> flag_uncertainty rule.
+
+    `entity_id_field` is always excluded so record identity remains strictly required.
+    """
+    declared_inputs = {f.name for f in profile.input_fields}
+    handled = {
+        rule.field
+        for rule in profile.rules
+        if rule.operator == "is_missing"
+        and rule.effect == "flag_uncertainty"
+        and rule.field in declared_inputs
+    }
+    handled.discard(profile.entity_id_field)
+    return handled
+
+
 class DatasetRowError(BaseModel):
     """Structured validation error tied to a single dataset row/field."""
 

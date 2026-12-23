@@ -984,8 +984,8 @@ export function EvolutionPage() {
                 <h3 className="text-sm font-semibold text-slate-200 mb-3">
                   v{activeResult.source_version_number} vs v{activeResult.generated_version_number} Chart (%)
                 </h3>
-                <div className="h-64">
-                  <ResponsiveContainer width="100%" height="100%">
+                <div className="h-64 w-full min-w-0">
+                  <ResponsiveContainer width="100%" height={256} minWidth={0}>
                     <BarChart data={comparisonChartData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                       <XAxis dataKey="metric" tick={{ fill: "#cbd5e1", fontSize: 11 }} />
@@ -1003,11 +1003,13 @@ export function EvolutionPage() {
                         dataKey={`v${activeResult.source_version_number}`}
                         fill="#64748b"
                         radius={[4, 4, 0, 0]}
+                        isAnimationActive={false}
                       />
                       <Bar
                         dataKey={`v${activeResult.generated_version_number}`}
                         fill="#22d3ee"
                         radius={[4, 4, 0, 0]}
+                        isAnimationActive={false}
                       />
                     </BarChart>
                   </ResponsiveContainer>
